@@ -8,7 +8,7 @@ const { cloudinary } = require('../config/cloudinary');
 const fs = require('fs');
 const path = require('path');
 const { Readable } = require('stream');
-const https = require('https');
+const https = require('node:https');
 
 /** How long one upload attempt may go without progress before it is abandoned. */
 const UPLOAD_TIMEOUT_MS = 20000;

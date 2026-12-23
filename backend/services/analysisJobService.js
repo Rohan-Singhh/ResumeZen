@@ -295,6 +295,11 @@ const createAnalysisJobService = (overrides = {}) => {
           });
           return stored;
         } catch (error) {
+          // The job was failed or removed while the file was uploading (or
+          // the record could not be written). Either way no job owns the
+          // file, so remove it; the cause is already logged by whoever
+          // failed the job.
+          console.warn(`[job ${job._id}] removing a file stored after the job ended: ${error.message}`);
           await deps.deleteUpload(stored.publicId, stored.resourceType || 'image');
           return null;
         }
