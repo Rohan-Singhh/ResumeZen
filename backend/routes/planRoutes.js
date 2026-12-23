@@ -14,6 +14,7 @@ const router = express.Router();
 const Plan = require('../models/Plan');
 const UserPlan = require('../models/UserPlan');
 const planCatalog = require('../services/planCatalog');
+const { toObjectId } = require('../utils/ids');
 const authMiddleware = require('../middleware/authMiddleware');
 const validate = require('../middleware/validate');
 
@@ -48,7 +49,7 @@ router.get('/user', authMiddleware, async (req, res) => {
   // One query for the user's plans; the plan details are attached from the
   // in-memory catalogue rather than a second populate query.
   const userPlans = await planCatalog.attachPlans(
-    await UserPlan.find({ userId: req.user.userId, isActive: true }).lean()
+    await UserPlan.find({ userId: toObjectId(req.user.userId), isActive: true }).lean()
   );
 
   res.json({

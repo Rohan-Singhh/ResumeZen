@@ -13,15 +13,10 @@
  *    stale-job reaper can still find and return the credit.
  */
 
-const mongoose = require('mongoose');
 const UserPlan = require('../models/UserPlan');
 const planCatalog = require('./planCatalog');
 
-/**
- * Ids arrive from request-derived values. Casting them here means a query can
- * only ever compare against an ObjectId, never against an operator object.
- */
-const toObjectId = (value) => new mongoose.Types.ObjectId(String(value));
+const { toObjectId } = require('../utils/ids');
 
 class CreditError extends Error {
   /**

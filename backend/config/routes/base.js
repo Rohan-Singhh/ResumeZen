@@ -18,6 +18,9 @@ const pingDatabase = async () => {
     await mongoose.connection.db.admin().ping();
     return Math.round(Number(process.hrtime.bigint() - startedAt) / 1e5) / 10;
   } catch (error) {
+    // A failed ping is the answer, not an exception to surface: the caller
+    // reports the database as degraded.
+    console.warn('Health check: database ping failed:', error.message);
     return null;
   }
 };

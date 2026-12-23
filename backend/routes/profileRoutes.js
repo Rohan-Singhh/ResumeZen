@@ -9,6 +9,7 @@ const multer = require('multer');
 const upload = multer({ dest: 'uploads/' });
 const { uploadImage, deleteFromCloudinary } = require('../services/uploadService');
 const analysisJobs = require('../services/analysisJobService');
+const { toObjectId } = require('../utils/ids');
 const UserAuth = require('../models/UserAuth');
 const UserProfile = require('../models/UserProfile');
 const UserLinks = require('../models/UserLinks');
@@ -27,10 +28,11 @@ router.get('/', authMiddleware, async (req, res) => {
     // The three documents are independent, so read them in one round trip
     // instead of three. `.lean()` skips building Mongoose documents for data
     // that is only read and serialised.
+    const userId = toObjectId(req.user.userId);
     const [userAuth, userProfile, userLinks] = await Promise.all([
-      UserAuth.findById(req.user.userId).lean(),
-      UserProfile.findOne({ userId: req.user.userId }).lean(),
-      UserLinks.findOne({ userId: req.user.userId }).lean()
+      UserAuth.findById(userId).lean(),
+      UserProfile.findOne({ userId }).lean(),
+      UserLinks.findOne({ userId }).lean()
     ]);
 
     if (!userAuth) {
