@@ -80,7 +80,7 @@ suite('analysis jobs', () => {
 
   test.before(async () => {
     console.log = console.warn = console.error = () => {};
-    await mongoose.connect(uri, { dbName: 'resumezen_test_jobs' });
+    await mongoose.connect(uri, { dbName: 'resumezen_test_jobs', serverSelectionTimeoutMS: 5000 });
     await mongoose.connection.dropDatabase();
     await Promise.all([AnalysisJob.init(), ResumeAnalysis.init(), UserPlan.init(), Plan.init()]);
     plans = {
@@ -299,6 +299,162 @@ suite('analysis jobs', () => {
     release();
     await service.idle();
     assert.equal((await service.getForUser(job._id, userId)).job.status, 'succeeded');
+  });
+
+  test('a crash between failing a job and refunding it does not lose the credit', async () => {
+    const plan = await givePlan(1);
+    // What that crash leaves: the job is already terminal, the credit still held.
+    const jobId = new mongoose.Types.ObjectId();
+    await UserPlan.updateOne({ _id: plan._id }, { $inc: { creditsLeft: -1 }, $push: { pendingJobs: jobId } });
+    await AnalysisJob.create({
+      _id: jobId, userId, idempotencyKey: 'key-halffail-1', status: 'failed', finalized: false,
+      heartbeatAt: new Date(Date.now() - 10 * 60 * 1000),
+      error: { code: 'INTERNAL', message: 'x', httpStatus: 500 },
+      file: { publicId: 'resumes/halffail', resourceType: 'image' }
+    });
+    // A report written by a pipeline that was still running when the job failed.
+    await ResumeAnalysis.create({ userId, planId: plan._id, jobId, resumeUrl: 'https://cdn.test/x.pdf', ...report() });
+
+    const { service, calls } = tracked(makeService());
+    await service.reapStale();
+    await service.reapStale();
+
+    assert.equal(await creditsLeft(plan), 1, 'returned once');
+    assert.equal(await pending(plan), 0);
+    assert.equal(await ResumeAnalysis.countDocuments({ jobId }), 0, 'a refunded job keeps no report');
+    assert.deepEqual(calls.deleted, ['resumes/halffail'], 'the file is removed once');
+    assert.equal((await AnalysisJob.findById(jobId)).finalized, true);
+  });
+
+  test('a job that was just failed is not re-processed before its pipeline settles', async () => {
+    const plan = await givePlan(1);
+    const { service, calls } = tracked(makeService({
+      analyze: async () => ({ success: false, error: 'down' })
+    }));
+    const { job } = await service.submit({ userId, idempotencyKey: 'key-fresh-fail-1', file });
+    await service.idle();
+    await service.reapStale();
+
+    assert.equal((await AnalysisJob.findById(job._id)).finalized, false, 'left for a later pass');
+    assert.equal(await creditsLeft(plan), 1);
+    assert.equal(calls.deleted.length, 1);
+  });
+
+  test('if recording success fails after the report is saved, the job fails cleanly', async () => {
+    const plan = await givePlan(1);
+    const { service, calls } = tracked(makeService());
+
+    const original = AnalysisJob.findOneAndUpdate;
+    AnalysisJob.findOneAndUpdate = function patched(filter, update, ...rest) {
+      if (update?.$set?.status === 'succeeded') throw new Error('primary stepped down');
+      return original.call(this, filter, update, ...rest);
+    };
+    let job;
+    try {
+      ({ job } = await service.submit({ userId, idempotencyKey: 'key-commit-fail-1', file }));
+      await service.idle();
+    } finally {
+      AnalysisJob.findOneAndUpdate = original;
+    }
+
+    const { job: done } = await service.getForUser(job._id, userId);
+    assert.equal(done.status, 'failed');
+    assert.equal(done.error.code, 'INTERNAL');
+    assert.equal(await ResumeAnalysis.countDocuments({ userId }), 0, 'no report left in history');
+    assert.equal(await creditsLeft(plan), 1);
+    assert.deepEqual(calls.deleted, ['resumes/1']);
+  });
+
+  test('concurrent uploads cannot exceed the queue limit', async () => {
+    const plan = await givePlan(5);
+    let release;
+    const gate = new Promise((resolve) => { release = resolve; });
+    const { service } = tracked(makeService({
+      config: { concurrency: 1, maxQueued: 2 },
+      analyze: async () => { await gate; return { success: true, data: { structured: report(), raw: '{}', model: 'm' } }; }
+    }));
+
+    const results = await Promise.allSettled(
+      Array.from({ length: 5 }, (_, i) => service.submit({ userId, idempotencyKey: `key-admit-${i}`, file }))
+    );
+    const accepted = results.filter((r) => r.status === 'fulfilled').length;
+    const busy = results.filter((r) => r.status === 'rejected' && /a lot of resumes/.test(r.reason.message)).length;
+
+    assert.equal(accepted, 2);
+    assert.equal(busy, 3);
+    assert.equal(await creditsLeft(plan), 3, 'refused uploads were not charged');
+
+    release();
+    await service.idle();
+  });
+
+  test('an upload admitted while shutdown begins is refused and refunded', async () => {
+    const plan = await givePlan(1);
+    const { service, calls } = makeService();
+
+    // Start shutting down at the exact point the old code was vulnerable:
+    // after the admission check, while the job is being written.
+    const original = AnalysisJob.create;
+    let shuttingDown;
+    AnalysisJob.create = async function patched(...args) {
+      const created = await original.apply(this, args);
+      shuttingDown = service.shutdown(0);
+      return created;
+    };
+    try {
+      await assert.rejects(
+        service.submit({ userId, idempotencyKey: 'key-late-admit-1', file }),
+        /restarting/
+      );
+    } finally {
+      AnalysisJob.create = original;
+    }
+    await shuttingDown;
+
+    const job = await AnalysisJob.findOne({ userId, idempotencyKey: 'key-late-admit-1' });
+    assert.equal(job.status, 'failed');
+    assert.equal(calls.analyze, 0, 'the job never started');
+    assert.equal(await creditsLeft(plan), 1);
+  });
+
+  test('a file that finishes uploading after its job was failed is removed', async () => {
+    const plan = await givePlan(1);
+    let finishUpload;
+    const uploading = new Promise((resolve) => { finishUpload = resolve; });
+    const { service, calls } = makeService({
+      uploadFile: async () => { await uploading; return { secure_url: 'https://cdn.test/late.pdf', publicId: 'resumes/late', resourceType: 'image' }; }
+    });
+
+    await service.submit({ userId, idempotencyKey: 'key-late-upload-1', file });
+    await new Promise((r) => setTimeout(r, 100));
+    await service.shutdown(0);
+    assert.deepEqual(calls.deleted, [], 'nothing to delete yet: the upload has not landed');
+
+    finishUpload();
+    await service.idle();
+    assert.deepEqual(calls.deleted, ['resumes/late']);
+    assert.equal(calls.analyze, 0);
+    assert.equal(await creditsLeft(plan), 1);
+  });
+
+  test('deleting an account stops its running job and leaves nothing behind', async () => {
+    await givePlan(2);
+    let release;
+    const gate = new Promise((resolve) => { release = resolve; });
+    const { service, calls } = tracked(makeService({
+      analyze: async () => { await gate; return { success: true, data: { structured: report(), raw: '{}', model: 'm' } }; }
+    }));
+
+    await service.submit({ userId, idempotencyKey: 'key-purge-1', file });
+    await new Promise((r) => setTimeout(r, 100));
+    await service.purgeUser(userId);
+    assert.equal(await AnalysisJob.countDocuments({ userId }), 0);
+
+    release();
+    await service.idle();
+    assert.equal(await ResumeAnalysis.countDocuments({ userId }), 0, 'the worker did not write a report afterwards');
+    assert.equal(await AnalysisJob.countDocuments({ userId }), 0);
+    assert.ok(calls.deleted.includes('resumes/1'));
   });
 
   test('shutdown fails and refunds a job that cannot finish in time', async () => {

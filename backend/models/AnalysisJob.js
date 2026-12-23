@@ -37,7 +37,8 @@ const AnalysisJobSchema = new mongoose.Schema({
     size: { type: Number, default: null },
     url: { type: String, default: null },
     publicId: { type: String, default: null },
-    resourceType: { type: String, default: null }
+    resourceType: { type: String, default: null },
+    deleted: { type: Boolean, default: false }
   },
 
   resumeAnalysisId: { type: mongoose.Schema.Types.ObjectId, ref: 'ResumeAnalysis', default: null },
@@ -47,6 +48,11 @@ const AnalysisJobSchema = new mongoose.Schema({
     message: { type: String, default: null },
     httpStatus: { type: Number, default: null }
   },
+
+  // False until the side effects of reaching a terminal state are known to be
+  // complete: the credit refunded or settled, and for a failed job its report
+  // and upload removed. The reaper finishes whatever a crash left undone.
+  finalized: { type: Boolean, default: false },
 
   timings: {
     extractMs: { type: Number, default: null },

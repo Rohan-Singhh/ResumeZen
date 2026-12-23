@@ -77,7 +77,7 @@ suite('resume routes', () => {
     process.env.OPENROUTER_FALLBACK_MODELS = 'test/fallback';
     process.env.JWT_SECRET = 'test-secret';
 
-    await mongoose.connect(uri, { dbName: 'resumezen_test_http' });
+    await mongoose.connect(uri, { dbName: 'resumezen_test_http', serverSelectionTimeoutMS: 5000 });
     await mongoose.connection.dropDatabase();
 
     const Plan = require('../models/Plan');

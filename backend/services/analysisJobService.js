@@ -23,6 +23,11 @@
  *    job and returns the credit;
  *  - on shutdown, in-flight jobs get a grace period and are then failed and
  *    refunded rather than left to the reaper.
+ *
+ * Reaching a terminal status and performing its side effects (refund, cleanup)
+ * are separate writes, so a crash can land between them. Every side effect is
+ * idempotent and a job stays `finalized: false` until they are confirmed; the
+ * reaper repeats them for any terminal job that is not finalized.
  */
 
 const AnalysisJob = require('../models/AnalysisJob');
@@ -47,7 +52,13 @@ const DEFAULTS = {
   heartbeatMs: 20 * 1000,
   /** A non-terminal job silent for this long is treated as abandoned. */
   staleMs: 3 * 60 * 1000,
-  reapIntervalMs: 60 * 1000
+  reapIntervalMs: 60 * 1000,
+  /**
+   * How long after a job turns terminal the reaper re-checks its side effects.
+   * Long enough for a pipeline that was still running in this process to
+   * notice and withdraw whatever it wrote.
+   */
+  finalizeAfterMs: 30 * 1000
 };
 
 /** A failure with a code the client can act on and the status it maps to. */
@@ -89,6 +100,8 @@ const FAILURES = {
 
 const isDuplicateKey = (error) => error?.code === 11000;
 
+const RESTARTING = 'The server is restarting. Please try again in a moment.';
+
 /**
  * @param {Object} overrides - Dependencies and tunables, replaceable in tests
  */
@@ -107,6 +120,8 @@ const createAnalysisJobService = (overrides = {}) => {
   /** jobId -> Promise of the running job */
   const active = new Map();
   let accepting = true;
+  /** Uploads past the admission check but not yet in `waiting`. */
+  let admitting = 0;
   let reapTimer = null;
 
   // ─── State transitions ─────────────────────────────────────
@@ -118,16 +133,38 @@ const createAnalysisJobService = (overrides = {}) => {
     );
 
   /**
-   * Fail a job, return its credit and delete its upload. The status change is
-   * conditional on the job not being finished, so a job is failed (and
-   * refunded) at most once even if a worker and the reaper race.
+   * Undo what a failed job may have left behind: the reserved credit, a saved
+   * report, the stored file. Each step is idempotent, so this is safe to run
+   * again after a crash or alongside a pipeline that is still winding down.
+   *
+   * @returns {Promise<boolean>} True if this call returned a credit
    */
-  const failJob = async (jobId, failure, { fromStatuses = ['queued', 'processing'] } = {}) => {
+  const cleanUpFailed = async (job) => {
+    const refunded = await credits.refundCredit(job.userId, job._id);
+    await ResumeAnalysis.deleteOne({ jobId: job._id });
+    if (job.file?.publicId && !job.file.deleted) {
+      const deleted = await deps.deleteUpload(job.file.publicId, job.file.resourceType || 'image');
+      if (deleted) await AnalysisJob.updateOne({ _id: job._id }, { $set: { 'file.deleted': true } });
+    }
+    return refunded;
+  };
+
+  /**
+   * Fail a job, return its credit and remove its report and upload. The status
+   * change is conditional on the job not being finished, so a job is failed at
+   * most once even if a worker and the reaper race.
+   *
+   * The job is left `finalized: false` on purpose. If this process dies before
+   * the cleanup completes, or a pipeline in flight writes a report after it,
+   * the reaper's later pass repeats the cleanup and only then finalizes.
+   */
+  const failJob = async (jobId, failure) => {
     const job = await AnalysisJob.findOneAndUpdate(
-      { _id: jobId, status: { $in: fromStatuses } },
+      { _id: jobId, status: { $in: ['queued', 'processing'] } },
       {
         $set: {
           status: 'failed',
+          finalized: false,
           error: { code: failure.code, message: failure.message, httpStatus: failure.httpStatus },
           heartbeatAt: new Date()
         }
@@ -136,12 +173,21 @@ const createAnalysisJobService = (overrides = {}) => {
     );
     if (!job) return null;
 
-    const refunded = await credits.refundCredit(job.userId, job._id);
-    if (job.file?.publicId) {
-      await deps.deleteUpload(job.file.publicId, job.file.resourceType || 'image');
-    }
+    const refunded = await cleanUpFailed(job);
     console.log(`[job ${job._id}] failed: ${failure.code}${refunded ? ' (credit refunded)' : ''}`);
     return job;
+  };
+
+  /** Thrown inside the pipeline when the job was failed or removed underneath it. */
+  const abandoned = () => new JobFailure('ABANDONED', 'The job is no longer active.', 503);
+
+  /**
+   * Record progress, and confirm the job is still ours to work on. A job that
+   * was failed (shutdown, reaper) or deleted (account removal) matches nothing.
+   */
+  const advance = async (jobId, set) => {
+    const result = await touch(jobId, set);
+    if (result.matchedCount !== 1) throw abandoned();
   };
 
   // ─── The pipeline ──────────────────────────────────────────
@@ -156,17 +202,24 @@ const createAnalysisJobService = (overrides = {}) => {
       deps.extractText(file.buffer, file.mime)
     ]);
 
-    // Record the upload first, so a failure from here on can clean it up.
-    if (uploadSettled.status === 'fulfilled') {
-      const uploaded = uploadSettled.value;
-      await touch(job._id, {
+    if (uploadSettled.status === 'rejected') {
+      console.error(`[job ${job._id}] storage upload failed:`, uploadSettled.reason?.message);
+      throw FAILURES.storage();
+    }
+    const uploaded = uploadSettled.value;
+    const discardUpload = () => deps.deleteUpload(uploaded.publicId, uploaded.resourceType || 'image');
+
+    // Record the upload first, so a failure from here on can clean it up. If
+    // the job is already gone nobody else knows about this file: remove it.
+    try {
+      await advance(job._id, {
         'file.url': uploaded.secure_url,
         'file.publicId': uploaded.publicId,
         'file.resourceType': uploaded.resourceType
       });
-    } else {
-      console.error(`[job ${job._id}] storage upload failed:`, uploadSettled.reason?.message);
-      throw FAILURES.storage();
+    } catch (error) {
+      await discardUpload();
+      throw error;
     }
 
     if (extractionSettled.status === 'rejected') {
@@ -182,7 +235,7 @@ const createAnalysisJobService = (overrides = {}) => {
     // Refuse documents that are not resumes before paying for a model call.
     if (!looksLikeResume(text).ok) throw FAILURES.notAResume();
 
-    await touch(job._id, { stage: 'analyzing', 'timings.extractMs': extractMs });
+    await advance(job._id, { stage: 'analyzing', 'timings.extractMs': extractMs });
     const analyzeStartedAt = Date.now();
     const analysis = await deps.analyze(text);
     if (!analysis.success) {
@@ -191,14 +244,14 @@ const createAnalysisJobService = (overrides = {}) => {
     }
     const analyzeMs = Date.now() - analyzeStartedAt;
 
-    await touch(job._id, { stage: 'saving', 'timings.analyzeMs': analyzeMs });
+    await advance(job._id, { stage: 'saving', 'timings.analyzeMs': analyzeMs });
 
     // Written last: nothing reaches history unless every step succeeded.
     const report = await ResumeAnalysis.create({
       userId: job.userId,
       planId: job.userPlanId,
       jobId: job._id,
-      resumeUrl: uploadSettled.value.secure_url,
+      resumeUrl: uploaded.secure_url,
       ...analysis.data.structured,
       aiModel: analysis.data.model,
       textSource: extraction.source,
@@ -220,13 +273,15 @@ const createAnalysisJobService = (overrides = {}) => {
     );
 
     if (!finished) {
-      // The job was failed underneath us (shutdown or reaper) and its credit
-      // already returned. Withdraw the report so the two stay consistent.
+      // The job was failed or removed underneath us and its credit already
+      // returned. Withdraw the report and the file so nothing is left over.
       await ResumeAnalysis.deleteOne({ _id: report._id });
+      await discardUpload();
       return;
     }
 
     await credits.settleCredit(job.userId, job._id);
+    await AnalysisJob.updateOne({ _id: job._id }, { $set: { finalized: true } });
     console.log(
       `[job ${job._id}] succeeded in ${totalMs}ms ` +
       `(extract ${extractMs}ms via ${extraction.source}, analyze ${analyzeMs}ms via ${analysis.data.model})`
@@ -252,6 +307,8 @@ const createAnalysisJobService = (overrides = {}) => {
       if (!(error instanceof JobFailure)) {
         console.error(`[job ${claimed._id}] unexpected error:`, error);
       }
+      // If the error struck after the report was saved, failing the job also
+      // removes that report: a refunded job never keeps its output.
       await failJob(claimed._id, error instanceof JobFailure ? error : FAILURES.internal())
         .catch((failError) => console.error(`[job ${claimed._id}] could not record failure:`, failError));
     } finally {
@@ -292,11 +349,22 @@ const createAnalysisJobService = (overrides = {}) => {
     const existing = await AnalysisJob.findOne({ userId, idempotencyKey });
     if (existing) return { job: existing, created: false };
 
-    if (!accepting) throw new ServiceBusyError('The server is restarting. Please try again in a moment.');
-    if (waiting.length >= config.maxQueued) {
+    if (!accepting) throw new ServiceBusyError(RESTARTING);
+    // The check and the increment run with no await between them, so
+    // concurrent uploads cannot all pass and buffer more files than allowed.
+    if (waiting.length + admitting >= config.maxQueued) {
       throw new ServiceBusyError('We are handling a lot of resumes right now. Please try again in a minute.');
     }
 
+    admitting += 1;
+    try {
+      return await admit({ userId, idempotencyKey, file });
+    } finally {
+      admitting -= 1;
+    }
+  };
+
+  const admit = async ({ userId, idempotencyKey, file }) => {
     let job;
     try {
       job = await AnalysisJob.create({
@@ -322,6 +390,13 @@ const createAnalysisJobService = (overrides = {}) => {
       await credits.refundCredit(userId, job._id).catch(() => {});
       await AnalysisJob.deleteOne({ _id: job._id });
       throw error;
+    }
+
+    // Shutdown may have begun while the writes above were in flight. Its sweep
+    // of the queue has already run, so this job must not be started.
+    if (!accepting) {
+      await failJob(job._id, FAILURES.interrupted());
+      throw new ServiceBusyError(RESTARTING);
     }
 
     waiting.push({ job, file });
@@ -375,6 +450,7 @@ const createAnalysisJobService = (overrides = {}) => {
         );
         if (completed) {
           await credits.settleCredit(userId, _id);
+          await AnalysisJob.updateOne({ _id }, { $set: { finalized: true } });
           recovered += 1;
         }
         continue;
@@ -383,7 +459,58 @@ const createAnalysisJobService = (overrides = {}) => {
       if (await failJob(_id, FAILURES.interrupted())) recovered += 1;
     }
     if (recovered > 0) console.log(`[jobs] reaper recovered ${recovered} abandoned job(s)`);
+
+    await finalizeTerminal();
     return recovered;
+  };
+
+  /**
+   * Confirm the side effects of jobs that reached a terminal state. Covers a
+   * process that died between marking a job failed and refunding it, and a
+   * pipeline that saved a report just after its job was failed.
+   */
+  const finalizeTerminal = async () => {
+    const settledBefore = new Date(Date.now() - config.finalizeAfterMs);
+    const pending = await AnalysisJob.find({
+      status: { $in: ['succeeded', 'failed'] },
+      finalized: false,
+      heartbeatAt: { $lt: settledBefore }
+    }).lean();
+
+    for (const job of pending) {
+      if (active.has(String(job._id))) continue;
+      if (job.status === 'failed') {
+        const refunded = await cleanUpFailed(job);
+        if (refunded) console.log(`[job ${job._id}] reaper returned a credit left behind by a crash`);
+      } else {
+        await credits.settleCredit(job.userId, job._id);
+      }
+      await AnalysisJob.updateOne({ _id: job._id }, { $set: { finalized: true } });
+    }
+  };
+
+  /**
+   * Remove every trace of a user's jobs, for account deletion. In-flight jobs
+   * are failed first; their pipelines then find the job gone and withdraw any
+   * report or file they produce.
+   *
+   * @param {string} rawUserId
+   */
+  const purgeUser = async (rawUserId) => {
+    const userId = toObjectId(rawUserId);
+    const inFlight = await AnalysisJob.find({ userId, status: { $in: ['queued', 'processing'] } })
+      .select('_id').lean();
+    for (const { _id } of inFlight) {
+      await failJob(_id, FAILURES.interrupted());
+    }
+
+    // Failed jobs that were never cleaned up still own a file in storage.
+    const unfinished = await AnalysisJob.find({ userId, status: 'failed', finalized: false }).lean();
+    for (const job of unfinished) {
+      await cleanUpFailed(job);
+    }
+
+    await AnalysisJob.deleteMany({ userId });
   };
 
   /** Start the periodic reaper. Runs once immediately to recover from a crash. */
@@ -432,7 +559,7 @@ const createAnalysisJobService = (overrides = {}) => {
     }
   };
 
-  return { submit, getForUser, reapStale, start, shutdown, idle };
+  return { submit, getForUser, purgeUser, reapStale, start, shutdown, idle };
 };
 
 module.exports = createAnalysisJobService();

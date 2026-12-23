@@ -8,6 +8,7 @@ const router = express.Router();
 const multer = require('multer');
 const upload = multer({ dest: 'uploads/' });
 const { uploadImage, deleteFromCloudinary } = require('../services/uploadService');
+const analysisJobs = require('../services/analysisJobService');
 const UserAuth = require('../models/UserAuth');
 const UserProfile = require('../models/UserProfile');
 const UserLinks = require('../models/UserLinks');
@@ -215,6 +216,10 @@ router.delete('/', authMiddleware, async (req, res) => {
       await deleteFromCloudinary(userProfile.avatarUrl);
     }
     
+    // Stop any analysis still running for this user and remove its jobs, so a
+    // worker cannot write a new report or file after the account is gone.
+    await analysisJobs.purgeUser(userId);
+
     // Find all resumes and delete them from Cloudinary
     const userResumes = await ResumeAnalysis.find({ userId });
     for (const resume of userResumes) {
