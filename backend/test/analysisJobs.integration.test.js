@@ -427,9 +427,12 @@ suite('analysis jobs', () => {
   test('a file that finishes uploading after its job was failed is removed', async () => {
     const plan = await givePlan(1);
     let finishUpload;
+    let finishAnalysis;
     const uploading = new Promise((resolve) => { finishUpload = resolve; });
+    const analysing = new Promise((resolve) => { finishAnalysis = resolve; });
     const { service, calls } = makeService({
-      uploadFile: async () => { await uploading; return { secure_url: 'https://cdn.test/late.pdf', publicId: 'resumes/late', resourceType: 'image' }; }
+      uploadFile: async () => { await uploading; return { secure_url: 'https://cdn.test/late.pdf', publicId: 'resumes/late', resourceType: 'image' }; },
+      analyze: async () => { await analysing; return { success: true, data: { structured: report(), raw: '{}', model: 'm' } }; }
     });
 
     await service.submit({ userId, idempotencyKey: 'key-late-upload-1', file });
@@ -437,7 +440,9 @@ suite('analysis jobs', () => {
     await service.shutdown(0);
     assert.deepEqual(calls.deleted, [], 'nothing to delete yet: the upload has not landed');
 
+    // Both the upload and the model answer after the job was failed.
     finishUpload();
+    finishAnalysis();
     await service.idle();
     assert.deepEqual(calls.deleted, ['resumes/late']);
     assert.equal(await ResumeAnalysis.countDocuments({ userId }), 0, 'no report was written for the failed job');
@@ -581,8 +586,8 @@ suite('analysis jobs', () => {
     assert.deepEqual(calls.deleted, [], 'nothing was stored, so nothing to remove');
   });
 
-  test('a slow store does not hold the analysis up', async () => {
-    await givePlan(1);
+  test('the report is ready before a slow file store finishes, and the link follows', async () => {
+    const plan = await givePlan(1);
     let finishUpload;
     const uploading = new Promise((resolve) => { finishUpload = resolve; });
     const { service, calls } = tracked(makeService({
@@ -590,15 +595,110 @@ suite('analysis jobs', () => {
     }));
 
     const { job } = await service.submit({ userId, idempotencyKey: 'key-slowstore-1', file });
-    await new Promise((r) => setTimeout(r, 150));
-    assert.equal(calls.analyze, 1, 'the model ran while the file was still uploading');
-    assert.equal((await service.getForUser(job._id, userId)).job.stage, 'saving');
+    await new Promise((r) => setTimeout(r, 200));
+
+    const early = await service.getForUser(job._id, userId);
+    assert.equal(early.job.status, 'succeeded', 'the user has the report while the file is still uploading');
+    assert.equal(early.report.overallScore, 69);
+    assert.equal(early.report.fileStatus, 'pending');
+    assert.equal(early.report.resumeUrl, null);
+    assert.equal(await creditsLeft(plan), 0);
 
     finishUpload();
     await service.idle();
+    const later = await service.getForUser(job._id, userId);
+    assert.equal(later.report.fileStatus, 'stored');
+    assert.equal(later.report.resumeUrl, 'https://cdn.test/slow.pdf');
+    assert.equal(later.job.file.publicId, 'resumes/slow');
+    assert.deepEqual(calls.deleted, []);
+  });
+
+  test('a file store that fails after the report was shown is recorded as failed', async () => {
+    await givePlan(1);
+    let failUpload;
+    const uploading = new Promise((resolve, reject) => { failUpload = reject; });
+    const { service } = tracked(makeService({ uploadFile: () => uploading }));
+
+    const { job } = await service.submit({ userId, idempotencyKey: 'key-latefail-1', file });
+    await new Promise((r) => setTimeout(r, 200));
+    assert.equal((await service.getForUser(job._id, userId)).report.fileStatus, 'pending');
+
+    failUpload(new Error('Request Timeout'));
+    await service.idle();
     const { job: done, report: saved } = await service.getForUser(job._id, userId);
     assert.equal(done.status, 'succeeded');
-    assert.equal(saved.resumeUrl, 'https://cdn.test/slow.pdf');
+    assert.equal(saved.fileStatus, 'failed');
+    assert.equal(saved.resumeUrl, null);
+  });
+
+  test('uploading the same file again attaches the copy that failed to store', async () => {
+    const plan = await givePlan(1);
+    let fail = true;
+    const { service, calls } = tracked(makeService({
+      uploadFile: async () => {
+        calls.upload += 1;
+        if (fail) throw new Error('Request Timeout');
+        return { secure_url: 'https://cdn.test/second-try.pdf', publicId: 'resumes/second-try', resourceType: 'image' };
+      }
+    }));
+
+    const first = await service.submit({ userId, idempotencyKey: 'key-reattach-1', file });
+    await service.idle();
+    assert.equal((await service.getForUser(first.job._id, userId)).report.fileStatus, 'failed');
+
+    fail = false;
+    const second = await service.submit({ userId, idempotencyKey: 'key-reattach-2', file });
+    assert.equal(second.job.reuse, 'own');
+    await service.idle();
+
+    const { report: saved } = await service.getForUser(second.job._id, userId);
+    assert.equal(saved.fileStatus, 'stored');
+    assert.equal(saved.resumeUrl, 'https://cdn.test/second-try.pdf');
+    assert.equal(calls.analyze, 1, 'the model was not asked again');
+    assert.equal(await creditsLeft(plan), 0, 'and no credit was taken for the repeat');
+    assert.equal(await ResumeAnalysis.countDocuments({ userId }), 1);
+
+    // A report that already has its file is left alone.
+    const uploadsBefore = calls.upload;
+    await service.submit({ userId, idempotencyKey: 'key-reattach-3', file });
+    await service.idle();
+    assert.equal(calls.upload, uploadsBefore);
+  });
+
+  test('a report left waiting for its file by a dead process stops waiting', async () => {
+    const plan = await givePlan(1);
+    const stale = await ResumeAnalysis.create({
+      userId, planId: plan._id, resumeUrl: null, ...report(),
+      fileStatus: 'pending', fileStatusAt: new Date(Date.now() - 10 * 60 * 1000)
+    });
+    const fresh = await ResumeAnalysis.create({
+      userId, planId: plan._id, resumeUrl: null, ...report(),
+      fileStatus: 'pending', fileStatusAt: new Date()
+    });
+
+    const { service } = tracked(makeService());
+    await service.reapStale();
+
+    assert.equal((await ResumeAnalysis.findById(stale._id)).fileStatus, 'failed');
+    assert.equal((await ResumeAnalysis.findById(fresh._id)).fileStatus, 'pending', 'an upload that may still be running is left alone');
+  });
+
+  test('a file that lands after its report was deleted is removed', async () => {
+    await givePlan(1);
+    let finishUpload;
+    const uploading = new Promise((resolve) => { finishUpload = resolve; });
+    const { service, calls } = tracked(makeService({
+      uploadFile: async () => { await uploading; return { secure_url: 'https://cdn.test/orphan.pdf', publicId: 'resumes/orphan', resourceType: 'image' }; }
+    }));
+
+    const { job } = await service.submit({ userId, idempotencyKey: 'key-orphan-1', file });
+    await new Promise((r) => setTimeout(r, 200));
+    await ResumeAnalysis.deleteMany({ userId });
+
+    finishUpload();
+    await service.idle();
+    assert.deepEqual(calls.deleted, ['resumes/orphan']);
+    assert.equal((await service.getForUser(job._id, userId)).report, null);
   });
 
   test('shutdown fails and refunds a job that cannot finish in time', async () => {

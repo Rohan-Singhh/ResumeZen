@@ -42,6 +42,16 @@ const ResumeAnalysisSchema = new mongoose.Schema({
     ref: 'AnalysisJob',
   },
 
+  // Whether the copy of the file has been stored. The report is saved as soon
+  // as the analysis is done; storing the file may still be running then.
+  //   pending - the upload is in flight, the link will follow
+  //   stored  - resumeUrl is set
+  //   failed  - the upload gave up; the same file can be uploaded again to attach it
+  // Null on reports from before this field existed (resumeUrl says it all).
+  fileStatus: { type: String, enum: ['pending', 'stored', 'failed', null], default: null },
+  // When fileStatus last became 'pending', to detect an upload whose process died.
+  fileStatusAt: { type: Date, default: null },
+
   // SHA-256 of the uploaded file and the prompt version that analysed it.
   // Together they identify "the same analysis": an identical file under the
   // same prompt gets the same report, so the model need not run again.

@@ -24,6 +24,10 @@
  *  - on shutdown, in-flight jobs get a grace period and are then failed and
  *    refunded rather than left to the reaper.
  *
+ * The stored copy of the file is deliberately not part of that: the report is
+ * saved and shown as soon as the analysis is done, and the file is attached
+ * to it when its upload lands (`fileStatus` on the report says where that is).
+ *
  * Reaching a terminal status and performing its side effects (refund, cleanup)
  * are separate writes, so a crash can land between them. Every side effect is
  * idempotent and a job stays `finalized: false` until they are confirmed; the
@@ -59,7 +63,13 @@ const DEFAULTS = {
    * Long enough for a pipeline that was still running in this process to
    * notice and withdraw whatever it wrote.
    */
-  finalizeAfterMs: 30 * 1000
+  finalizeAfterMs: 30 * 1000,
+  /**
+   * A report still waiting for its file after this long belonged to a process
+   * that died mid-upload. Well above the longest an upload can take (three
+   * attempts of twenty seconds).
+   */
+  filePendingMs: 5 * 60 * 1000
 };
 
 /** A failure with a code the client can act on and the status it maps to. */
@@ -219,6 +229,71 @@ const createAnalysisJobService = (overrides = {}) => {
 
   // ─── The pipeline ──────────────────────────────────────────
 
+  // ─── File storage ──────────────────────────────────────────
+
+  /**
+   * Store the uploaded file and record it on its job.
+   *
+   * The file is recorded on the job the moment it lands, so that whatever
+   * fails the job afterwards knows to remove it. If the job has already
+   * failed or been removed by then, nobody else knows about the file, so it
+   * is removed here. Never rejects.
+   *
+   * @returns {Promise<Object|null>} The stored file, or null if there is none
+   */
+  const storeFile = (job, file) => {
+    const task = deps.uploadFile(file.buffer, file.name || 'resume.pdf').then(
+      async (stored) => {
+        const recorded = await AnalysisJob.updateOne(
+          { _id: job._id, status: { $in: ['processing', 'succeeded'] } },
+          {
+            $set: {
+              'file.url': stored.secure_url,
+              'file.publicId': stored.publicId,
+              'file.resourceType': stored.resourceType
+            }
+          }
+        ).then((result) => result.matchedCount === 1, () => false);
+        if (recorded) return stored;
+
+        console.warn(`[job ${job._id}] removing a file stored after the job ended`);
+        await deps.deleteUpload(stored.publicId, stored.resourceType || 'image');
+        return null;
+      },
+      (error) => {
+        console.error(`[job ${job._id}] could not store the file:`, error?.message || error);
+        return null;
+      }
+    );
+    // Nothing on the request path waits for this; keep a handle for shutdown.
+    trackCleanup(task);
+    return task;
+  };
+
+  /**
+   * Finish a report that was saved while its file was still uploading: add
+   * the link, or record that there will not be one. If the report has gone in
+   * the meantime, the file has no owner and is removed.
+   */
+  const attachFile = async (reportId, stored) => {
+    if (!stored) {
+      await ResumeAnalysis.updateOne({ _id: reportId, fileStatus: 'pending' }, { $set: { fileStatus: 'failed' } });
+      return;
+    }
+    const attached = await ResumeAnalysis.updateOne(
+      { _id: reportId, fileStatus: 'pending' },
+      { $set: { resumeUrl: stored.secure_url, fileStatus: 'stored' } }
+    );
+    if (attached.matchedCount !== 1) {
+      await deps.deleteUpload(stored.publicId, stored.resourceType || 'image');
+    }
+  };
+
+  /** Run a file task in the background, logging instead of rejecting. */
+  const inBackground = (promise, what) => {
+    trackCleanup(promise.catch((error) => console.error(`[jobs] ${what} failed:`, error)));
+  };
+
   /** Use the analysis of a report already saved for an identical file. */
   const reuseSaved = async (job, saved) => {
     await advance(job._id, { stage: 'saving', reuse: 'shared' });
@@ -276,41 +351,17 @@ const createAnalysisJobService = (overrides = {}) => {
         .sort({ createdAt: -1 }).select(ANALYSIS_FIELDS.join(' ')).lean()
       : null;
 
-    // Storing the file runs alongside everything else and is only waited for
-    // at the end, so a slow store never delays the analysis. It also cannot
-    // fail it: the report is what the user paid for, and the stored copy is
-    // only a link back to the file. If the store gives up, the report is
-    // saved without that link.
-    //
-    // The file is recorded on the job the moment it lands, so that whatever
-    // fails the job afterwards knows to remove it. If the job is already gone
-    // by then, nobody else knows about the file: remove it here.
-    const uploading = deps.uploadFile(file.buffer, file.name || 'resume.pdf').then(
-      async (stored) => {
-        try {
-          await advance(job._id, {
-            'file.url': stored.secure_url,
-            'file.publicId': stored.publicId,
-            'file.resourceType': stored.resourceType
-          });
-          return stored;
-        } catch (error) {
-          // The job was failed or removed while the file was uploading (or
-          // the record could not be written). Either way no job owns the
-          // file, so remove it; the cause is already logged by whoever
-          // failed the job.
-          console.warn(`[job ${job._id}] removing a file stored after the job ended: ${error.message}`);
-          await deps.deleteUpload(stored.publicId, stored.resourceType || 'image');
-          return null;
-        }
-      },
-      (error) => {
-        console.error(`[job ${job._id}] could not store the file; continuing without it:`, error?.message || error);
-        return null;
-      }
-    );
-    // Not awaited on the failure paths, so keep a handle for shutdown and tests.
-    trackCleanup(uploading);
+    // Storing the file runs alongside everything else and nothing waits for
+    // it: the report is what the user paid for, and the stored copy is only a
+    // link back to the file. If the file has landed by the time the analysis
+    // is done, the report is saved with its link. If not, the report is saved
+    // and shown now, and the link is attached when the upload finishes.
+    const upload = { settled: false, stored: null };
+    const uploading = storeFile(job, file).then((stored) => {
+      upload.settled = true;
+      upload.stored = stored;
+      return stored;
+    });
 
     let outcome;
     if (saved) {
@@ -319,19 +370,22 @@ const createAnalysisJobService = (overrides = {}) => {
       const [extractionSettled] = await Promise.allSettled([deps.extractText(file.buffer, file.mime)]);
       outcome = await analyzeFresh(job, extractionSettled, startedAt);
     }
-
-    const uploaded = await uploading;
-    const discardUpload = async () => {
-      if (uploaded) await deps.deleteUpload(uploaded.publicId, uploaded.resourceType || 'image');
-    };
     const { analysisFields, extractMs, analyzeMs, source } = outcome;
+
+    // Decided once, here: the upload may land between now and the write.
+    const fileLanded = upload.settled;
+    const storedNow = fileLanded ? upload.stored : null;
+    let fileStatus = 'pending';
+    if (fileLanded) fileStatus = storedNow ? 'stored' : 'failed';
 
     // Written last: nothing reaches history unless every step succeeded.
     const report = await ResumeAnalysis.create({
       userId: job.userId,
       planId: job.userPlanId,
       jobId: job._id,
-      resumeUrl: uploaded ? uploaded.secure_url : null,
+      resumeUrl: storedNow ? storedNow.secure_url : null,
+      fileStatus,
+      fileStatusAt: fileStatus === 'pending' ? new Date() : null,
       fileHash: job.fileHash,
       analysisVersion: deps.analysisVersion,
       ...analysisFields
@@ -354,15 +408,21 @@ const createAnalysisJobService = (overrides = {}) => {
     if (!finished) {
       // The job was failed or removed underneath us and its credit already
       // returned. Withdraw the report and the file so nothing is left over.
+      // A file still uploading finds the job gone when it lands and removes
+      // itself (see storeFile).
       await ResumeAnalysis.deleteOne({ _id: report._id });
-      await discardUpload();
+      if (storedNow) await deps.deleteUpload(storedNow.publicId, storedNow.resourceType || 'image');
       return;
     }
 
     await credits.settleCredit(job.userId, job._id);
     await AnalysisJob.updateOne({ _id: job._id }, { $set: { finalized: true } });
+
+    if (!fileLanded) {
+      inBackground(uploading.then((stored) => attachFile(report._id, stored)), `attaching the file to report ${report._id}`);
+    }
     console.log(
-      `[job ${job._id}] succeeded in ${totalMs}ms (extract ${extractMs}ms, analyze ${analyzeMs}ms, from ${source})`
+      `[job ${job._id}] succeeded in ${totalMs}ms (extract ${extractMs}ms, analyze ${analyzeMs}ms, from ${source}, file ${fileStatus})`
     );
   };
 
@@ -411,6 +471,23 @@ const createAnalysisJobService = (overrides = {}) => {
   // ─── Public API ────────────────────────────────────────────
 
   /**
+   * A saved report whose file was never stored gets it from this upload of
+   * the same bytes. Claiming the report first (pending, conditionally) means
+   * two repeat uploads cannot both store a copy.
+   */
+  const attachMissingFile = (job, report, file) => {
+    if (report.resumeUrl || report.fileStatus === 'pending') return;
+    inBackground((async () => {
+      const claimed = await ResumeAnalysis.updateOne(
+        { _id: report._id, resumeUrl: null, fileStatus: { $ne: 'pending' } },
+        { $set: { fileStatus: 'pending', fileStatusAt: new Date() } }
+      );
+      if (claimed.modifiedCount !== 1) return;
+      await attachFile(report._id, await storeFile(job, file));
+    })(), `storing the missing file for report ${report._id}`);
+  };
+
+  /**
    * Accept an upload for analysis.
    *
    * @param {Object} params
@@ -433,7 +510,7 @@ const createAnalysisJobService = (overrides = {}) => {
     // prompt. Point a finished job at that report: no credit, no model call,
     // no second copy in history.
     const own = await ResumeAnalysis.findOne({ userId, fileHash, analysisVersion: deps.analysisVersion })
-      .sort({ createdAt: -1 }).select('_id').lean();
+      .sort({ createdAt: -1 }).select('_id resumeUrl fileStatus').lean();
     if (own) {
       try {
         const job = await AnalysisJob.create({
@@ -448,6 +525,7 @@ const createAnalysisJobService = (overrides = {}) => {
           file: { name: file.name, mime: file.mime, size: file.size }
         });
         console.log(`[job ${job._id}] reused this account's saved report ${own._id}; no credit taken`);
+        attachMissingFile(job, own, file);
         return { job, created: true };
       } catch (error) {
         if (isDuplicateKey(error)) {
@@ -596,6 +674,14 @@ const createAnalysisJobService = (overrides = {}) => {
       }
       await AnalysisJob.updateOne({ _id: job._id }, { $set: { finalized: true } });
     }
+
+    // A report still waiting for its file long after any upload could have
+    // finished: the process storing it died. Stop the spinner; the same file
+    // can be uploaded again to attach it.
+    await ResumeAnalysis.updateMany(
+      { fileStatus: 'pending', fileStatusAt: { $lt: new Date(Date.now() - config.filePendingMs) } },
+      { $set: { fileStatus: 'failed' } }
+    );
   };
 
   /**
@@ -646,10 +732,11 @@ const createAnalysisJobService = (overrides = {}) => {
 
     const abandoned = waiting.splice(0).map((w) => w.job._id);
 
-    if (active.size > 0) {
+    // Running jobs and file uploads still in flight share one grace period.
+    if (active.size > 0 || cleanups.size > 0) {
       let timer;
       const grace = new Promise((resolve) => { timer = setTimeout(resolve, graceMs); });
-      await Promise.race([Promise.allSettled(active.values()), grace]);
+      await Promise.race([Promise.allSettled([...active.values(), ...cleanups]), grace]);
       clearTimeout(timer);
     }
 

@@ -12,7 +12,7 @@ const https = require('node:https');
 
 /** How long one upload attempt may go without progress before it is abandoned. */
 const UPLOAD_TIMEOUT_MS = 20000;
-const UPLOAD_ATTEMPTS = 2;
+const UPLOAD_ATTEMPTS = 3;
 const RETRY_DELAY_MS = 750;
 
 /**
@@ -50,7 +50,8 @@ const withUploadRetry = async (attempt, options = {}) => {
       lastError = error;
       if (tries === attempts || !isRetryable(error)) break;
       console.warn(`Cloudinary upload attempt ${tries} failed (${error.message || error.code}); retrying`);
-      await sleep(delayMs);
+      // Back off a little more each time: 0.75s, then 1.5s.
+      await sleep(delayMs * tries);
     }
   }
   throw lastError;
