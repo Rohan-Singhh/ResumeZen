@@ -43,7 +43,54 @@ const capResumeText = (text, maxChars = MAX_RESUME_CHARS) => {
   return { text: kept.trimEnd(), truncated: true };
 };
 
+/** Headings and vocabulary that mark the standard parts of a resume. */
+const SECTION_SIGNALS = {
+  experience: /\b(work\s+experience|professional\s+experience|experience|employment|work\s+history|internships?)\b/i,
+  education: /\b(education|academics?|university|college|b\.?\s?tech|b\.?\s?e\b|bachelor|master|m\.?\s?tech|degree|cgpa|gpa)\b/i,
+  skills: /\b(skills|technologies|tech\s+stack|tools|competencies)\b/i,
+  projects: /\b(projects?|portfolio|open\s+source)\b/i,
+  summary: /\b(summary|objective|profile|about\s+me)\b/i,
+  credentials: /\b(certifications?|achievements?|awards?|publications?)\b/i
+};
+
+const CONTACT_SIGNAL = /[\w.+-]+@[\w-]+\.[\w.-]+|linkedin\.com\/|github\.com\/|(?:\+?\d[\s-]?){10,13}/i;
+
+const MIN_RESUME_WORDS = 40;
+
+/**
+ * Decide whether extracted text is plausibly a resume, before any model call
+ * is paid for.
+ *
+ * The previous check ran after the analysis had been generated and saved, and
+ * passed any document containing one short line that did not start with a
+ * digit — an invoice qualified. This one asks for the structure a resume
+ * actually has: several recognisable sections, and a way to contact the person.
+ *
+ * @param {string} text - Extracted text
+ * @returns {{ ok: boolean, reason: string | null, sections: string[] }}
+ */
+const looksLikeResume = (text) => {
+  const body = String(text || '');
+  const words = body.split(/\s+/).filter(Boolean).length;
+  const sections = Object.entries(SECTION_SIGNALS)
+    .filter(([, pattern]) => pattern.test(body))
+    .map(([name]) => name);
+
+  if (words < MIN_RESUME_WORDS) {
+    return { ok: false, reason: 'too little text', sections };
+  }
+
+  const hasContact = CONTACT_SIGNAL.test(body);
+  const ok = sections.length >= 3 || (sections.length === 2 && hasContact);
+  return {
+    ok,
+    reason: ok ? null : 'missing the sections a resume normally has',
+    sections
+  };
+};
+
 module.exports = {
   MAX_RESUME_CHARS,
-  capResumeText
+  capResumeText,
+  looksLikeResume
 };

@@ -7,7 +7,7 @@
 const { extractResumeText } = require('./textExtractionService');
 const { analyzeResume } = require('./aiAnalysisService');
 const ResumeAnalysis = require('../models/ResumeAnalysis');
-const { capResumeText } = require('./resumeText');
+const { capResumeText, looksLikeResume } = require('./resumeText');
 
 /**
  * Extract text from a resume already held in memory.
@@ -49,26 +49,6 @@ const analyzeResumeWithAI = async (text) => {
   }
 };
 
-// Helper to detect likely name anywhere in text
-function findLikelyName(text) {
-  const lines = text.split('\n').map(l => l.trim()).filter(Boolean);
-  for (const line of lines) {
-    if (
-      line.length > 2 && line.length < 40 &&
-      !line.match(/@/) && // not an email
-      !line.match(/^\d/) // not a number
-    ) {
-      return line;
-    }
-  }
-  return null;
-}
-
-// Helper to detect education keywords anywhere in text
-function hasEducationAnywhere(text) {
-  return /education|bachelor|master|phd|university|college|school|degree|diploma|qualification/i.test(text);
-}
-
 /**
  * Analyze already-extracted resume text with AI and persist the result.
  *
@@ -87,12 +67,23 @@ const analyzeExtraction = async (extraction, options = {}) => {
     if (truncated) {
       console.warn('[analyzeExtraction] Resume text exceeded the cap and was cut from the tail');
     }
-    // Analyze the extracted text with AI
+    // Refuse documents that are not resumes before paying for a model call.
+    const resumeCheck = looksLikeResume(truncatedText);
+    if (!resumeCheck.ok) {
+      console.log(`[analyzeExtraction] Rejected as not a resume: ${resumeCheck.reason}`);
+      return {
+        success: false,
+        code: 'NOT_A_RESUME',
+        error: "This doesn't look like a resume. Upload a resume with sections such as experience, education and skills."
+      };
+    }
+
     const analysis = await analyzeResumeWithAI(truncatedText);
 
     if (!analysis.success) {
       return {
         success: false,
+        code: 'ANALYSIS_UNAVAILABLE',
         error: 'We are sorry, but our AI models are currently experiencing high load and could not analyze your resume. Your credit has been refunded. Please try again later.'
       };
     }
@@ -100,49 +91,24 @@ const analyzeExtraction = async (extraction, options = {}) => {
     // Already validated and scored by buildAnalysisRecord (analysisSchema.js).
     const record = analysis.data.structured;
 
-    // Search the OCR text directly as a safety net for the two fields we use to
-    // decide whether the document was a resume at all.
-    const likelyName = findLikelyName(extraction.data.extractedText);
-    const hasEdu = hasEducationAnywhere(extraction.data.extractedText);
-    if (record.contactInformation.name === 'NA' && likelyName) {
-      record.contactInformation.name = likelyName;
-    }
+    // Persisted last: nothing reaches history unless every step succeeded.
+    const savedAnalysis = await ResumeAnalysis.create({
+      userId: options.userId,
+      planId: options.planId,
+      resumeUrl: pdfUrl,
+      ...record,
+      aiModel: analysis.data.model,
+      textSource: extraction.data.source,
+      raw: analysis.data.raw || null
+    });
 
-    // Save to ResumeAnalysis if userId and planId are provided
-    let savedAnalysis = null;
-    if (options.userId && options.planId && pdfUrl) {
-      savedAnalysis = await ResumeAnalysis.create({
-        userId: options.userId,
-        planId: options.planId,
-        resumeUrl: pdfUrl,
-        ...record,
-        aiModel: analysis.data.model,
-        textSource: extraction.data.source,
-        raw: analysis.data.raw || null
-      });
-    }
-
-    // Return success if we recovered anything identifying about the candidate
-    if (
-      record.contactInformation.name !== 'NA' ||
-      record.education.length > 0 ||
-      likelyName ||
-      hasEdu
-    ) {
-      return {
-        success: true,
-        data: {
-          analysis: { structured: record, model: analysis.data.model },
-          resumeAnalysisId: savedAnalysis ? savedAnalysis._id : null,
-          warning: null
-        }
-      };
-    }
-    // If truly nothing useful, return error
     return {
-      success: false,
-      error: 'Failed to process resume',
-      status: 422
+      success: true,
+      data: {
+        analysis: { structured: record, model: analysis.data.model },
+        resumeAnalysisId: savedAnalysis._id,
+        warning: null
+      }
     };
   } catch (error) {
     console.error('Error processing resume:', error);

@@ -156,8 +156,8 @@ router.post('/analyze-upload', authMiddleware, async (req, res) => {
       await refund('analysis failed');
       return res.status(422).json({
         success: false,
-        message: 'Failed to process resume',
-        error: processResult.error
+        code: processResult.code || 'ANALYSIS_FAILED',
+        message: processResult.error || 'Failed to process resume'
       });
     }
 

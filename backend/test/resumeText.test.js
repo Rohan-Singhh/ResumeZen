@@ -1,6 +1,6 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { capResumeText, MAX_RESUME_CHARS } = require('../services/resumeText');
+const { capResumeText, looksLikeResume, MAX_RESUME_CHARS } = require('../services/resumeText');
 
 const bullets = Array.from(
   { length: 30 },
@@ -47,4 +47,29 @@ test('oversized text is cut from the tail on a line boundary', () => {
 test('whitespace is normalised and empty input is safe', () => {
   assert.equal(capResumeText('a  \r\n\r\n\r\n\r\nb').text, 'a\n\nb');
   assert.deepEqual(capResumeText(undefined), { text: '', truncated: false });
+});
+
+test('a resume is recognised as one', () => {
+  const check = looksLikeResume(resume);
+  assert.equal(check.ok, true);
+  assert.ok(check.sections.includes('experience'));
+  assert.ok(check.sections.includes('education'));
+});
+
+test('documents that are not resumes are refused', () => {
+  const invoice = [
+    'INVOICE #4411',
+    'Billed to: Acme Corp, 12 Market Road',
+    ...Array.from({ length: 20 }, (_, i) => `Item ${i}: consulting hours, quantity 4, amount 2000`),
+    'Total due: 160000. Payment within 30 days by bank transfer.'
+  ].join('\n');
+  assert.equal(looksLikeResume(invoice).ok, false);
+
+  const essay = 'The monsoon arrived late that year and the river stayed low. '.repeat(30);
+  assert.equal(looksLikeResume(essay).ok, false);
+
+  assert.deepEqual(
+    [looksLikeResume('Rohan\nrohan@example.com').reason, looksLikeResume('').ok],
+    ['too little text', false]
+  );
 });
