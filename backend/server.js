@@ -19,6 +19,7 @@ const app = express();
 const PORT = process.env.PORT || 5000;
 
 const analysisJobs = require('./services/analysisJobService');
+const { warmUp: warmUpPdfParser } = require('./services/textExtractionService');
 
 /** How long in-flight analyses get to finish on shutdown, in ms. */
 const SHUTDOWN_GRACE_MS = 20000;
@@ -70,6 +71,12 @@ const startServer = async () => {
 
     // Recover analysis jobs abandoned by a previous process, then keep watch
     analysisJobs.start();
+
+    // Load the PDF parser now, while nobody is waiting, rather than during
+    // the first upload. Done before listening so "accepting requests" means
+    // ready to serve them at full speed.
+    const warmUpMs = await warmUpPdfParser();
+    console.log(`✅ PDF parser ready in ${warmUpMs}ms`);
 
     // Start the server
     server = app.listen(PORT, () => {

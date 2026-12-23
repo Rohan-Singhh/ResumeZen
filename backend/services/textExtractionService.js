@@ -44,6 +44,42 @@ const readPdfTextLayer = async (buffer) => {
   }
 };
 
+/** A one-page PDF containing the word "warm", small enough to keep inline. */
+const WARM_UP_PDF = Buffer.from([
+  '%PDF-1.4',
+  '1 0 obj<</Type/Catalog/Pages 2 0 R>>endobj',
+  '2 0 obj<</Type/Pages/Kids[3 0 R]/Count 1>>endobj',
+  '3 0 obj<</Type/Page/Parent 2 0 R/MediaBox[0 0 200 200]/Contents 4 0 R/Resources<</Font<</F1 5 0 R>>>>>>endobj',
+  '4 0 obj<</Length 37>>stream',
+  'BT /F1 12 Tf 20 100 Td (warm) Tj ET',
+  'endstream endobj',
+  '5 0 obj<</Type/Font/Subtype/Type1/BaseFont/Helvetica>>endobj',
+  'trailer<</Root 1 0 R/Size 6>>',
+  '%%EOF'
+].join('\n'));
+
+/**
+ * Load the PDF parser and run it once, before the server takes traffic.
+ *
+ * The parser is a large module that used to be loaded by the first upload
+ * after a start. On a small instance that took several seconds, during which
+ * the event loop was blocked and every other request stalled with it. Paying
+ * that cost at startup means no user does.
+ *
+ * Never throws: if the parser cannot be loaded, uploads fall back to OCR.
+ *
+ * @returns {Promise<number>} Milliseconds spent
+ */
+const warmUp = async () => {
+  const startedAt = Date.now();
+  try {
+    await readPdfTextLayer(WARM_UP_PDF);
+  } catch (error) {
+    console.warn(`PDF parser warm-up failed (${error.message}); the first upload will load it instead`);
+  }
+  return Date.now() - startedAt;
+};
+
 /**
  * Whether extracted text is good enough to analyse without OCR.
  * @param {string} text - Text layer contents
@@ -90,5 +126,6 @@ module.exports = {
   MIN_TEXT_LAYER_CHARS,
   extractResumeText,
   isUsableTextLayer,
-  readPdfTextLayer
+  readPdfTextLayer,
+  warmUp
 };
