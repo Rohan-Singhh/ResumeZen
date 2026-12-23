@@ -6,6 +6,7 @@ import SectionHeader from '../../../components/ui/SectionHeader';
 import EmptyState from '../../../components/ui/EmptyState';
 import { CheckIcon } from '@heroicons/react/20/solid';
 import { ease, spring } from '../../../utils/motion';
+import { roleHasAchievements } from '../../../utils/analysisSchema';
 
 function generateTasks(analysis) {
   if (!analysis) return [];
@@ -41,7 +42,7 @@ function generateTasks(analysis) {
     });
   }
 
-  const missingAchievements = workExp.filter(w => !w.achievements || w.achievements.length === 0);
+  const missingAchievements = workExp.filter((w) => !roleHasAchievements(w));
   if (missingAchievements.length > 0) {
     tasks.push({
       id: 'add-achievements',

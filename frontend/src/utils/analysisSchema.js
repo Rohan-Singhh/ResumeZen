@@ -25,6 +25,13 @@ const isBlank = (v) =>
 const asText = (v, fallback = '') => (isBlank(v) ? fallback : String(v).trim());
 
 /**
+ * Whether a role lists at least one measurable result. Current reports carry
+ * a count; older ones carry the bullets themselves.
+ */
+export const roleHasAchievements = (role) =>
+  Number(role?.achievementCount) > 0 || (Array.isArray(role?.achievements) && role.achievements.length > 0);
+
+/**
  * @param {Object|null} record - A history record or a raw structured response
  * @returns {Object|null} - Canonical analysis, or null when there is nothing
  */

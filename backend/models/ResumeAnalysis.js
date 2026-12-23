@@ -59,8 +59,12 @@ const ResumeAnalysisSchema = new mongoose.Schema({
         company: { type: String, default: 'NA' },
         position: { type: String, default: 'NA' },
         duration: { type: String, default: 'NA' },
-        responsibilities: { type: [String], default: [] },
-        achievements: { type: [String], default: [] }
+        // Number of bullets for the role that state a measurable result.
+        achievementCount: { type: Number, default: 0, min: 0 },
+        // Written by reports from before the model stopped copying bullets
+        // back; kept so those records still load.
+        responsibilities: { type: [String], default: undefined },
+        achievements: { type: [String], default: undefined }
       }
     ],
     default: []

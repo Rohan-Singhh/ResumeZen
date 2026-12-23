@@ -6,7 +6,7 @@
  * one model returns a usable answer.
  */
 
-const { buildAnalysisRecord } = require('./analysisSchema');
+const { buildAnalysisRecord, ANALYSIS_RESPONSE_SCHEMA, MAX_LIST_ITEMS } = require('./analysisSchema');
 const {
   buildTargets,
   callModel,
@@ -30,6 +30,13 @@ const AI_TOTAL_BUDGET_MS = positiveInt(process.env.AI_TOTAL_BUDGET_MS, 120000);
 /** Hard deadline for a single model call, in ms. */
 const AI_PER_CALL_TIMEOUT_MS = positiveInt(process.env.AI_PER_CALL_TIMEOUT_MS, 45000);
 
+/**
+ * Ceiling on one analysis reply. A report is under 2,000 tokens; the rest is
+ * headroom for the hidden reasoning some models bill as output, because a
+ * reply cut off mid-JSON is a wasted call.
+ */
+const AI_MAX_OUTPUT_TOKENS = positiveInt(process.env.AI_MAX_OUTPUT_TOKENS, 3000);
+
 /** Job matching is still answered inside one HTTP request the browser abandons at 90s. */
 const SYNC_TOTAL_BUDGET_MS = 60000;
 const SYNC_PER_CALL_TIMEOUT_MS = 20000;
@@ -39,40 +46,20 @@ const SYNC_PER_CALL_TIMEOUT_MS = 20000;
  * cannot drift apart. This must stay in sync with models/ResumeAnalysis.js.
  */
 const RESPONSE_SCHEMA = `{
-  "contactInformation": {
-    "name": "Full name, or NA",
-    "email": "Email, or NA",
-    "phone": "Phone, or NA",
-    "location": "Location, or NA",
-    "linkedin": "LinkedIn URL, or NA"
-  },
-  "summary": "The candidate's professional summary, or NA",
-  "skills": {
-    "technical": ["Technical skills found in the resume"],
-    "soft": ["Soft skills found in the resume"]
-  },
+  "contactInformation": { "name": "Full name, or NA", "email": "or NA", "phone": "or NA", "location": "or NA", "linkedin": "URL, or NA" },
+  "summary": "The candidate's professional summary in one or two sentences, or NA",
+  "skills": { "technical": ["Technical skills found in the resume"], "soft": ["Soft skills found in the resume"] },
   "workExperience": [
-    {
-      "company": "Company name",
-      "position": "Job title",
-      "duration": "e.g. Jan 2022 - Present",
-      "responsibilities": ["What they were responsible for"],
-      "achievements": ["Quantified achievements only"]
-    }
+    { "company": "Company name", "position": "Job title", "duration": "e.g. Jan 2022 - Present", "achievementCount": 0 }
   ],
   "education": [
-    {
-      "institution": "School name",
-      "degree": "e.g. B.Tech",
-      "field": "e.g. Computer Science",
-      "graduationDate": "e.g. 2024"
-    }
+    { "institution": "School name", "degree": "e.g. B.Tech", "field": "e.g. Computer Science", "graduationDate": "e.g. 2024" }
   ],
   "certifications": ["Certification names"],
-  "strengths": ["2-5 genuine strengths, stated plainly"],
+  "strengths": ["Genuine strengths, stated plainly"],
   "recruiterScreening": {
-    "brutalFeedback": ["1-3 direct reasons this resume would be rejected"],
-    "redFlags": ["1-3 major red flags or critical issues"]
+    "brutalFeedback": ["Direct reasons this resume would be rejected"],
+    "redFlags": ["Major red flags or critical issues"]
   },
   "atsOptimization": {
     "score": 0,
@@ -81,7 +68,7 @@ const RESPONSE_SCHEMA = `{
   },
   "technicalDepth": {
     "score": 0,
-    "stackRelevance": "Brief direct assessment of their tech stack",
+    "stackRelevance": "One-sentence assessment of their tech stack",
     "overusedBuzzwords": ["Buzzwords used without supporting evidence"],
     "skillGaps": ["Critical skills missing for their level"]
   },
@@ -91,11 +78,7 @@ const RESPONSE_SCHEMA = `{
     "missingMetrics": ["Areas where impact was claimed with no numbers"],
     "recommendedMetricInjections": ["Concrete bullet rewrites, e.g. 'Instead of X, say Y'"]
   },
-  "rubric": {
-    "keywordAlignment": 0,
-    "clarity": 0,
-    "riskSignals": 0
-  }
+  "rubric": { "keywordAlignment": 0, "clarity": 0, "riskSignals": 0 }
 }`;
 
 /**
@@ -168,7 +151,10 @@ ${RESPONSE_SCHEMA}
 
 Rules:
 - Extraction fields (contactInformation, summary, skills, workExperience, education, certifications) must reflect what is actually written in the resume. Do not invent entries. Use "NA" or [] when absent.
+- workExperience.achievementCount is the number of bullets for that role that state a measurable result. Do not copy the bullets themselves.
 - Audit fields are your assessment. Penalize vague statements without metrics, buzzword padding, and shallow full-stack claims. Reward quantified achievements and ownership of scale or production systems.
+- Be brief. List skills and certifications in full. Every other list holds at most ${MAX_LIST_ITEMS} items, the most important first, and each item is one sentence of at most 25 words.
+- Output minified JSON: no indentation, no line breaks, no spaces between tokens.
 
 Return ONLY valid JSON with no other text.
 
@@ -333,10 +319,12 @@ const analyzeResume = async (resumeText) => {
   const result = await runWithFallbacks({
     systemPrompt: getSystemPrompt(),
     userPrompt: getAnalysisPrompt(resumeText),
-    maxTokens: 4000,
+    maxTokens: AI_MAX_OUTPUT_TOKENS,
     temperature: 0, // Deterministic output
     label: 'analyzeResume',
-    validate: buildAnalysisRecord
+    validate: buildAnalysisRecord,
+    // Providers that support it are made to follow the schema exactly.
+    responseSchema: ANALYSIS_RESPONSE_SCHEMA
   });
 
   if (!result.success) {

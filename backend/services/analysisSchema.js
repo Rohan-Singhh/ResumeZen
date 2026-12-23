@@ -20,12 +20,32 @@ const text = z.preprocess(
   z.string()
 );
 
-const stringList = z.preprocess(
-  (v) => (Array.isArray(v)
-    ? v.filter((item) => typeof item === 'string' && item.trim()).map((item) => item.trim())
-    : []),
-  z.array(z.string())
-);
+/**
+ * The most items any list in a report may hold. The prompt asks for this many
+ * at most; enforcing it here keeps a model that ignores the instruction from
+ * bloating the stored report.
+ */
+const MAX_LIST_ITEMS = 5;
+
+const cleanStrings = (v) => (Array.isArray(v)
+  ? v.filter((item) => typeof item === 'string' && item.trim()).map((item) => item.trim())
+  : []);
+
+/** Skills and certifications are facts from the resume, so they are not capped. */
+const stringList = z.preprocess(cleanStrings, z.array(z.string()));
+
+/** Assessment lists, capped at MAX_LIST_ITEMS. */
+const shortList = z.preprocess((v) => cleanStrings(v).slice(0, MAX_LIST_ITEMS), z.array(z.string()));
+
+/**
+ * How many of a role's bullets state a measurable result. Older model output
+ * listed the bullets themselves under `achievements`; that still counts.
+ */
+const achievementCount = (role) => {
+  const count = Number(role?.achievementCount);
+  if (Number.isFinite(count) && count >= 0) return Math.min(Math.round(count), 99);
+  return Array.isArray(role?.achievements) ? cleanStrings(role.achievements).length : 0;
+};
 
 /** Accept 85, 85.4 and "85"; anything else is left for zod to reject. */
 const toNumber = (v) => {
@@ -62,41 +82,92 @@ const modelOutputSchema = z.object({
   }),
   summary: text,
   skills: object({ technical: stringList, soft: stringList }),
-  workExperience: objectList({
-    company: text,
-    position: text,
-    duration: text,
-    responsibilities: stringList,
-    achievements: stringList
-  }),
+  workExperience: z.preprocess(
+    (v) => (Array.isArray(v)
+      ? v.filter((item) => item && typeof item === 'object')
+        .map((role) => ({ ...role, achievementCount: achievementCount(role) }))
+      : []),
+    z.array(z.object({
+      company: text,
+      position: text,
+      duration: text,
+      achievementCount: z.number().int().min(0)
+    }))
+  ),
   education: objectList({
     institution: text, degree: text, field: text, graduationDate: text
   }),
   certifications: stringList,
 
-  strengths: stringList,
-  recruiterScreening: object({ brutalFeedback: stringList, redFlags: stringList }),
+  strengths: shortList,
+  recruiterScreening: object({ brutalFeedback: shortList, redFlags: shortList }),
   atsOptimization: object({
     score,
-    missingKeywords: stringList,
-    formattingIssues: stringList
+    missingKeywords: shortList,
+    formattingIssues: shortList
   }),
   technicalDepth: object({
     score,
     stackRelevance: text,
-    overusedBuzzwords: stringList,
-    skillGaps: stringList
+    overusedBuzzwords: shortList,
+    skillGaps: shortList
   }),
   impactAndOwnership: object({
     score,
-    weakVerbs: stringList,
-    missingMetrics: stringList,
-    recommendedMetricInjections: stringList
+    weakVerbs: shortList,
+    missingMetrics: shortList,
+    recommendedMetricInjections: shortList
   }),
   rubric: object({
     keywordAlignment: optionalScore,
     clarity: optionalScore,
     riskSignals: optionalScore
+  })
+});
+
+// ─── JSON Schema for constrained output ──────────────────────
+
+const str = { type: 'string' };
+const int = { type: 'integer' };
+const strings = { type: 'array', items: str };
+
+/** Strict mode wants every property required and nothing extra, at every level. */
+const strictObject = (properties) => ({
+  type: 'object',
+  properties,
+  required: Object.keys(properties),
+  additionalProperties: false
+});
+
+/**
+ * The same shape as `modelOutputSchema`, as JSON Schema, for providers that
+ * can force a reply to match one. It carries structure only: ranges and list
+ * lengths are enforced by the zod schema above, which every reply still goes
+ * through whether or not the provider constrained it.
+ */
+const ANALYSIS_RESPONSE_SCHEMA = Object.freeze({
+  name: 'resume_analysis',
+  schema: strictObject({
+    contactInformation: strictObject({ name: str, email: str, phone: str, location: str, linkedin: str }),
+    summary: str,
+    skills: strictObject({ technical: strings, soft: strings }),
+    workExperience: {
+      type: 'array',
+      items: strictObject({ company: str, position: str, duration: str, achievementCount: int })
+    },
+    education: {
+      type: 'array',
+      items: strictObject({ institution: str, degree: str, field: str, graduationDate: str })
+    },
+    certifications: strings,
+    strengths: strings,
+    recruiterScreening: strictObject({ brutalFeedback: strings, redFlags: strings }),
+    atsOptimization: strictObject({ score: int, missingKeywords: strings, formattingIssues: strings }),
+    technicalDepth: strictObject({ score: int, stackRelevance: str, overusedBuzzwords: strings, skillGaps: strings }),
+    impactAndOwnership: strictObject({
+      score: int, weakVerbs: strings, missingMetrics: strings, recommendedMetricInjections: strings
+    }),
+    rubric: strictObject({ keywordAlignment: int, clarity: int, riskSignals: int })
   })
 });
 
@@ -200,6 +271,8 @@ const buildAnalysisRecord = (ai) => {
 
 module.exports = {
   SCORE_WEIGHTS,
+  MAX_LIST_ITEMS,
+  ANALYSIS_RESPONSE_SCHEMA,
   AnalysisValidationError,
   buildAnalysisRecord,
   computeOverallScore,
