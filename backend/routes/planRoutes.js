@@ -313,64 +313,8 @@ router.post('/use-credit', authMiddleware, validate(planIdSchema), async (req, r
   });
 });
 
-/**
- * @route   POST /api/plans/refund-credit
- * @desc    Refund a credit back to user's active plan when resume validation fails
- * @access  Private
- */
-router.post('/refund-credit', authMiddleware, validate(planIdSchema), async (req, res) => {
-  const { planId } = req.body;
-
-  // Find the user plan (read-only lookup, used to distinguish unlimited plans)
-  const existing = await UserPlan.findOne({
-    _id: planId,
-    userId: req.user.userId,
-    isActive: true
-  }).populate('planId');
-
-  if (!existing) {
-    return res.status(404).json({
-      success: false,
-      message: 'Plan not found or not active',
-      error: 'The requested user plan does not exist or is not active'
-    });
-  }
-
-  // If plan is unlimited, no need to refund credits
-  if (existing.planId.isUnlimited) {
-    return res.json({
-      success: true,
-      message: 'Credit not refunded for unlimited plan',
-      userPlan: existing
-    });
-  }
-
-  // Atomic increment, capped at the plan's original credit count. Without
-  // the cap this endpoint could be called in a loop to farm free credits.
-  const userPlan = await UserPlan.findOneAndUpdate(
-    {
-      _id: planId,
-      userId: req.user.userId,
-      isActive: true,
-      $expr: { $lt: ['$creditsLeft', existing.planId.credits] }
-    },
-    { $inc: { creditsLeft: 1 } },
-    { new: true }
-  ).populate('planId');
-
-  if (!userPlan) {
-    return res.status(400).json({
-      success: false,
-      message: 'Refund not applicable',
-      error: 'Credits are already at or above the plan maximum'
-    });
-  }
-
-  res.json({
-    success: true,
-    message: 'Credit refunded successfully',
-    userPlan
-  });
-});
+// There is deliberately no refund endpoint. Credits are returned by the server
+// when an analysis job fails (services/creditService.js). A client-callable
+// refund let any user top their balance back up after every analysis.
 
 module.exports = router;
