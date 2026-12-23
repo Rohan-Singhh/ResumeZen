@@ -67,3 +67,14 @@ test('garbled or near-empty text layers are not trusted', () => {
   assert.equal(isUsableTextLayer('\u25a1\u25a0\u2022'.repeat(200)), false);
   assert.equal(isUsableTextLayer('Experienced backend engineer. '.repeat(20)), true);
 });
+
+test('warming up loads the parser so the next PDF is read without the start-up cost', async () => {
+  const { warmUp, readPdfTextLayer } = require('../services/textExtractionService');
+  const ms = await warmUp();
+  assert.equal(typeof ms, 'number');
+
+  const startedAt = Date.now();
+  const { text } = await readPdfTextLayer(pdf);
+  assert.match(text, /Asha Rao/);
+  assert.ok(Date.now() - startedAt < 1000, 'a warmed parser reads a small PDF quickly');
+});

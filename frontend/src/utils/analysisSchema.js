@@ -57,6 +57,8 @@ export function normalizeAnalysis(record) {
     id: record._id || null,
     createdAt: record.createdAt || null,
     resumeUrl: record.resumeUrl || null,
+    // 'pending' while the file is still being stored, 'failed' if it could not be
+    fileStatus: record.fileStatus || (record.resumeUrl ? 'stored' : null),
 
     contactInformation: {
       name: asText(src.contactInformation?.name),
