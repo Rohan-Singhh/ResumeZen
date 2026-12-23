@@ -15,6 +15,7 @@
 
 const mongoose = require('mongoose');
 const UserPlan = require('../models/UserPlan');
+const planCatalog = require('./planCatalog');
 
 /**
  * Ids arrive from request-derived values. Casting them here means a query can
@@ -45,9 +46,10 @@ class CreditError extends Error {
 const reserveCredit = async (rawUserId, rawJobId) => {
   const userId = toObjectId(rawUserId);
   const jobId = toObjectId(rawJobId);
-  const userPlans = await UserPlan.find({ userId, isActive: true })
-    .populate('planId')
-    .sort({ purchasedAt: -1 });
+  // Plan details come from the in-memory catalogue, not a populate query.
+  const userPlans = await planCatalog.attachPlans(
+    await UserPlan.find({ userId, isActive: true }).sort({ purchasedAt: -1 }).lean()
+  );
 
   if (userPlans.length === 0) {
     throw new CreditError('NO_PLAN', 'No active plan found');

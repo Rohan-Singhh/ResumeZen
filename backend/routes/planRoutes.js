@@ -13,6 +13,7 @@ const { z } = require('zod');
 const router = express.Router();
 const Plan = require('../models/Plan');
 const UserPlan = require('../models/UserPlan');
+const planCatalog = require('../services/planCatalog');
 const authMiddleware = require('../middleware/authMiddleware');
 const validate = require('../middleware/validate');
 
@@ -27,8 +28,11 @@ const planIdSchema = z.object({
  * @access  Public
  */
 router.get('/', async (req, res) => {
-  const plans = await Plan.find().sort({ price: 1 });
+  const plans = await planCatalog.listPlans();
 
+  // The catalogue is the same for everyone and changes rarely, so browsers
+  // and the CDN may reuse it briefly.
+  res.set('Cache-Control', 'public, max-age=300');
   res.json({
     success: true,
     plans
@@ -41,11 +45,11 @@ router.get('/', async (req, res) => {
  * @access  Private
  */
 router.get('/user', authMiddleware, async (req, res) => {
-  // Get all active user plans
-  const userPlans = await UserPlan.find({
-    userId: req.user.userId,
-    isActive: true
-  }).populate('planId');
+  // One query for the user's plans; the plan details are attached from the
+  // in-memory catalogue rather than a second populate query.
+  const userPlans = await planCatalog.attachPlans(
+    await UserPlan.find({ userId: req.user.userId, isActive: true }).lean()
+  );
 
   res.json({
     success: true,
@@ -60,7 +64,7 @@ router.get('/user', authMiddleware, async (req, res) => {
  */
 router.post('/:planId/purchase', authMiddleware, async (req, res) => {
   // Find the plan by code instead of _id
-  const plan = await Plan.findOne({ code: req.params.planId });
+  const plan = await planCatalog.getPlanByCode(req.params.planId);
   if (!plan) {
     return res.status(404).json({
       success: false,
@@ -123,7 +127,7 @@ router.post('/:planId/purchase', authMiddleware, async (req, res) => {
   res.json({
     success: true,
     message: 'Plan purchased successfully',
-    userPlan: await userPlan.populate('planId')
+    userPlan: (await planCatalog.attachPlans([userPlan.toObject()]))[0]
   });
 });
 
@@ -243,6 +247,8 @@ router.post('/seed', async (req, res) => {
   ];
 
   await Plan.insertMany(plans);
+  // The catalogue is cached in memory; make the new plans visible at once.
+  planCatalog.invalidate();
 
   res.json({
     success: true,
