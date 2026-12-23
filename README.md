@@ -289,10 +289,13 @@ Access:
 
 - **Backend**
   - `services`: Core business logic and external API integrations
-    - `aiAnalysisService.js`: OpenRouter AI integration for resume analysis
-    - `ocrService.js`: OCR Space integration for text extraction
+    - `analysisJobService.js`: Background analysis jobs (worker, recovery, shutdown)
+    - `creditService.js`: Reserving, settling and refunding credits
+    - `textExtractionService.js`: PDF text layer first, OCR as fallback
+    - `ocrService.js`: OCR Space integration for scanned PDFs and images
+    - `aiAnalysisService.js`: OpenRouter model chain with deadlines and fallbacks
+    - `analysisSchema.js`: Validation of model output and server-side scoring
     - `uploadService.js`: Cloudinary integration for file storage
-    - `resumeParserService.js`: Resume data extraction and formatting
   - `routes`: API endpoint definitions
   - `models`: MongoDB schemas and data models
   - `middleware`: Express middleware (auth, error handling, etc.)
@@ -301,11 +304,20 @@ Access:
 ### Features in Detail
 
 #### Resume Analysis
-- Upload PDF resume
-- Extract text with OCR
-- Process resume content with AI
-- Generate ATS score and improvement suggestions
-- Store analysis results
+
+Analysis runs as a background job, so the upload request returns immediately.
+
+1. `POST /api/resume/analyze-upload` checks the file by its content, reserves
+   one credit and responds `202` with a job id. Sending the same
+   `Idempotency-Key` header again returns the same job and is charged once.
+2. A worker extracts the text (the PDF's own text layer, or OCR for scans and
+   images), checks that the document is a resume, and calls the model chain.
+3. The model grades six dimensions. Its reply is validated, and the overall
+   score, verdict and risk level are computed on the server.
+4. `GET /api/resume/jobs/:id` reports the stage and, once finished, the report.
+
+If any step fails, the credit is returned and the stored file is deleted. Jobs
+interrupted by a crash or a deploy are detected and refunded as well.
 
 #### User Authentication
 - Google login integration
@@ -330,6 +342,10 @@ npm test
 # Run backend tests
 cd backend
 npm test
+
+# Include the integration tests, which need a MongoDB
+docker run -d -p 27017:27017 mongo:7
+MONGODB_TEST_URI=mongodb://127.0.0.1:27017 npm test
 ```
 
 ---
