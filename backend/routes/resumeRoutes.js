@@ -114,19 +114,11 @@ router.post('/analyze-upload', authMiddleware, async (req, res) => {
     };
     refundCredit = refund;
 
-    // express-fileupload only populates req.body when the multipart form has
-    // non-file text fields. The client may send just the file, so req.body can
-    // be undefined here — default it before reading options.
-    const body = req.body || {};
-    const options = {
-      language: body.language || 'eng',
-      scale: body.scale !== 'false',
-      isTable: body.isTable === 'true',
-      engine: body.engine ? parseInt(body.engine, 10) : 2,
-      model: body.model,
-      userId,
-      planId: userPlan._id
-    };
+    // Nothing about the analysis is client-configurable: the OCR settings and
+    // the model chain are server decisions (the model override in particular
+    // let a caller choose what each credit cost us).
+    const options = { userId, planId: userPlan._id };
+    const startedAt = Date.now();
 
     // 2. Upload to Cloudinary and OCR the buffer concurrently.
     // OCR no longer needs the Cloudinary URL — it reads the bytes we already
@@ -154,11 +146,16 @@ router.post('/analyze-upload', authMiddleware, async (req, res) => {
       });
     }
 
+    const extractedAt = Date.now();
+    console.log(`[analyze-upload] upload+extraction ${extractedAt - startedAt}ms`);
+
     // 3. Analyze the extracted text
     const processResult = await analyzeExtraction(extractionSettled.value, {
       ...options,
       resumeUrl: uploadResult.secure_url
     });
+
+    console.log(`[analyze-upload] analysis ${Date.now() - extractedAt}ms, total ${Date.now() - startedAt}ms`);
 
     if (!processResult.success) {
       await refund('analysis failed');

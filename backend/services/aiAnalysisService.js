@@ -12,7 +12,7 @@ if (!OPENROUTER_API_KEY) {
   console.error('OpenRouter API key is not set in environment variables');
 }
 
-const OPENROUTER_URL = 'https://openrouter.ai/api/v1/chat/completions';
+const OPENROUTER_URL = process.env.OPENROUTER_URL || 'https://openrouter.ai/api/v1/chat/completions';
 
 /**
  * Single source of truth for model selection. Routes and the frontend must not
@@ -43,10 +43,15 @@ const FALLBACK_MODELS = envFallbacks.length > 0
   ? envFallbacks
   : ['z-ai/glm-5.3:free', 'nvidia/nemotron-3-ultra-550b-a55b:free'];
 
-/** Per-request budget for the whole model chain, in ms. */
-const AI_TOTAL_BUDGET_MS = 60000;
-/** Per-model timeout, in ms. */
-const AI_PER_CALL_TIMEOUT_MS = 20000;
+const positiveInt = (value, fallback) => {
+  const n = parseInt(value, 10);
+  return Number.isFinite(n) && n > 0 ? n : fallback;
+};
+
+/** Budget for the whole model chain, in ms. */
+const AI_TOTAL_BUDGET_MS = positiveInt(process.env.AI_TOTAL_BUDGET_MS, 60000);
+/** Hard deadline for a single model call, in ms. */
+const AI_PER_CALL_TIMEOUT_MS = positiveInt(process.env.AI_PER_CALL_TIMEOUT_MS, 20000);
 
 /**
  * The response schema, defined once so the system prompt and the user prompt
@@ -174,15 +179,10 @@ Return only the JSON object. No markdown formatting, no explanation, no text out
 
 /**
  * Build the user prompt for resume analysis.
- * @param {string} resumeText - The OCR-extracted resume text
- * @param {Object} options - Custom options for analysis
+ * @param {string} resumeText - The extracted resume text
  * @returns {string} - Formatted prompt
  */
-const getAnalysisPrompt = (resumeText, options = {}) => {
-  if (options.prompt) {
-    return options.prompt.replace('${resumeText}', resumeText);
-  }
-
+const getAnalysisPrompt = (resumeText) => {
   return `Extract and audit the following resume. Return a JSON object with exactly this structure. Do not deviate, do not add keys, do not omit keys.
 
 ${RESPONSE_SCHEMA}
@@ -246,7 +246,12 @@ const callOpenRouter = async ({ model, systemPrompt, userPrompt, maxTokens, temp
         'HTTP-Referer': 'https://resumezen.com',
         'X-Title': 'ResumeZen'
       },
-      timeout
+      // axios' `timeout` only fires when the socket goes idle. OpenRouter
+      // keeps the connection warm with keep-alive bytes while a slow model
+      // generates, so a "20s" call was observed running past 60s. The abort
+      // signal is a wall-clock deadline that cannot be kept alive.
+      timeout,
+      signal: AbortSignal.timeout(timeout)
     }
   );
 
@@ -279,8 +284,13 @@ const buildModelQueue = (requested, useFallbacks = true) => {
  * @param {Object} params - Request parameters
  * @returns {Promise<Object>} - { success, data?, model?, error? }
  */
-const runWithFallbacks = async ({ models, systemPrompt, userPrompt, maxTokens, temperature, label, validate }) => {
-  const deadline = Date.now() + AI_TOTAL_BUDGET_MS;
+const runWithFallbacks = async ({
+  models, systemPrompt, userPrompt, maxTokens, temperature, label, validate,
+  totalBudgetMs = AI_TOTAL_BUDGET_MS,
+  perCallTimeoutMs = AI_PER_CALL_TIMEOUT_MS,
+  call = callOpenRouter
+}) => {
+  const deadline = Date.now() + totalBudgetMs;
   let lastError = null;
 
   for (const model of models) {
@@ -290,21 +300,23 @@ const runWithFallbacks = async ({ models, systemPrompt, userPrompt, maxTokens, t
       break;
     }
 
+    const startedAt = Date.now();
+    const timeout = Math.min(perCallTimeoutMs, remaining);
     try {
-      const { parsed, raw } = await callOpenRouter({
+      const { parsed, raw } = await call({
         model,
         systemPrompt,
         userPrompt,
         maxTokens,
         temperature,
-        timeout: Math.min(AI_PER_CALL_TIMEOUT_MS, remaining)
+        timeout
       });
 
       // Throws on an unusable reply, which sends us to the next model exactly
       // like a network failure would.
       const data = validate ? validate(parsed) : parsed;
 
-      console.log(`[${label}] Success with model ${model}`);
+      console.log(`[${label}] Success with model ${model} in ${Date.now() - startedAt}ms`);
       return { success: true, data, raw, model };
     } catch (error) {
       const status = error.response ? ` (HTTP ${error.response.status})` : '';
@@ -313,7 +325,9 @@ const runWithFallbacks = async ({ models, systemPrompt, userPrompt, maxTokens, t
       // just "Request failed with status code 404".
       const upstream = error.response?.data?.error?.message;
       const detail = upstream ? ` - ${upstream}` : '';
-      console.error(`[${label}] Model ${model} failed${status}: ${error.message}${detail}`);
+      const timedOut = error.code === 'ERR_CANCELED' || error.name === 'TimeoutError' || error.name === 'AbortError';
+      const message = timedOut ? `no complete reply within ${timeout}ms` : error.message;
+      console.error(`[${label}] Model ${model} failed after ${Date.now() - startedAt}ms${status}: ${message}${detail}`);
       lastError = error;
     }
   }
@@ -327,17 +341,19 @@ const runWithFallbacks = async ({ models, systemPrompt, userPrompt, maxTokens, t
 /**
  * Analyze resume text using AI.
  * @param {string} resumeText - Extracted text from resume
- * @param {Object} options - Analysis options
  * @returns {Promise<Object>} - AI analysis results
  */
-const analyzeResume = async (resumeText, options = {}) => {
+const analyzeResume = async (resumeText) => {
   if (!OPENROUTER_API_KEY) {
     return { success: false, error: 'OpenRouter API key is not configured' };
   }
 
-  const models = buildModelQueue(options.model);
-  const systemPrompt = options.systemPrompt || getSystemPrompt(models[0]);
-  const userPrompt = getAnalysisPrompt(resumeText, options);
+  // The model chain and both prompts are owned by the server. They used to be
+  // overridable per request, which let any signed-in user point a credit at an
+  // arbitrarily expensive model.
+  const models = buildModelQueue();
+  const systemPrompt = getSystemPrompt(models[0]);
+  const userPrompt = getAnalysisPrompt(resumeText);
 
   const result = await runWithFallbacks({
     models,
@@ -431,5 +447,8 @@ module.exports = {
   matchJobsWithAI,
   getSystemPrompt,
   getAnalysisPrompt,
+  runWithFallbacks,
+  buildModelQueue,
+  callOpenRouter,
   DEFAULT_MODEL
 };

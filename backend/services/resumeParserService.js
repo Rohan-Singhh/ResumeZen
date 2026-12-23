@@ -65,38 +65,25 @@ const extractResumeTextFromBuffer = async (buffer, mimeType, options = {}) => {
 };
 
 /**
- * Analyze resume using AI
+ * Analyze resume text using AI.
  * @param {string} text - Resume text to analyze
- * @param {Object} options - Analysis options
  * @returns {Promise<Object>} - Analysis results
  */
-const analyzeResumeWithAI = async (text, options = {}) => {
+const analyzeResumeWithAI = async (text) => {
   try {
-    console.log('Analyzing resume with AI...');
-    console.log('Using AI model:', options.model || 'default');
-    
-    // Validate text input
     if (!text || typeof text !== 'string' || text.trim().length === 0) {
       throw new Error('Invalid or empty resume text provided');
     }
-    
-    // Call the AI service to analyze the resume
-    const analysisResult = await analyzeResume(text, options);
 
+    const analysisResult = await analyzeResume(text);
     if (!analysisResult.success) {
       throw new Error(analysisResult.error || 'Failed to analyze resume with AI');
     }
 
-    return {
-      success: true,
-      data: analysisResult.data
-    };
+    return { success: true, data: analysisResult.data };
   } catch (error) {
-    console.error('Resume AI analysis error:', error);
-    return {
-      success: false,
-      error: error.message
-    };
+    console.error('Resume AI analysis error:', error.message);
+    return { success: false, error: error.message };
   }
 };
 
@@ -139,7 +126,7 @@ const analyzeExtraction = async (extraction, options = {}) => {
       console.warn('[analyzeExtraction] Resume text exceeded the cap and was cut from the tail');
     }
     // Analyze the extracted text with AI
-    const analysis = await analyzeResumeWithAI(truncatedText, options);
+    const analysis = await analyzeResumeWithAI(truncatedText);
 
     if (!analysis.success) {
       return {
