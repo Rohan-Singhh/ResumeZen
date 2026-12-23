@@ -14,6 +14,7 @@ const JOB_SOURCES = {
 };
 
 const JOB_CACHE_TTL_MS = 15 * 60 * 1000; // 15 minutes
+const JOB_FAILURE_TTL_MS = 2 * 60 * 1000; // 2 minutes
 
 /**
  * Process-local cache for upstream job responses.
@@ -37,17 +38,19 @@ const jobCache = new Map();
  */
 const cached = async (key, fetcher) => {
   const hit = jobCache.get(key);
-  if (hit && (Date.now() - hit.at) < JOB_CACHE_TTL_MS) {
+  if (hit && Date.now() < hit.expiresAt) {
     return hit.value;
   }
 
   const value = await fetcher();
 
-  // Don't cache empty results — those usually mean the upstream call failed,
-  // and caching them would extend a transient outage to a full TTL.
-  if (value.length > 0) {
-    jobCache.set(key, { at: Date.now(), value });
-  }
+  // An empty result usually means the upstream call failed. It is remembered
+  // too, but only briefly: long enough that a provider which is down or
+  // blocking us is not retried on every single request (one such provider
+  // was adding its full round trip to every job listing), short enough that
+  // a transient outage clears quickly.
+  const ttl = value.length > 0 ? JOB_CACHE_TTL_MS : JOB_FAILURE_TTL_MS;
+  jobCache.set(key, { expiresAt: Date.now() + ttl, value });
   return value;
 };
 
@@ -276,3 +279,7 @@ router.post('/match', authMiddleware, async (req, res) => {
 });
 
 module.exports = router;
+module.exports.cached = cached;
+module.exports.jobCache = jobCache;
+module.exports.JOB_CACHE_TTL_MS = JOB_CACHE_TTL_MS;
+module.exports.JOB_FAILURE_TTL_MS = JOB_FAILURE_TTL_MS;
