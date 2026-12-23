@@ -31,16 +31,18 @@ class CreditError extends Error {
 }
 
 /**
- * Reserve one credit for a job.
+ * Read which of a user's plans could pay for an analysis. Read-only.
  *
- * @param {string} userId
- * @param {import('mongoose').Types.ObjectId} jobId
- * @returns {Promise<{ userPlanId: import('mongoose').Types.ObjectId, isUnlimited: boolean }>}
+ * Called before any work is done for an upload, so an account with nothing to
+ * spend is turned away at once rather than after a job has been created and
+ * has to be removed again.
+ *
+ * @param {string} rawUserId
+ * @returns {Promise<{ unlimited: Object|null, withCredits: Object[] }>}
  * @throws {CreditError} When the user has no usable plan or no credits
  */
-const reserveCredit = async (rawUserId, rawJobId) => {
+const findSpendablePlans = async (rawUserId) => {
   const userId = toObjectId(rawUserId);
-  const jobId = toObjectId(rawJobId);
   // Plan details come from the in-memory catalogue, not a populate query.
   const userPlans = await planCatalog.attachPlans(
     await UserPlan.find({ userId, isActive: true }).sort({ purchasedAt: -1 }).lean()
@@ -55,16 +57,41 @@ const reserveCredit = async (rawUserId, rawJobId) => {
     p.planId && (!p.expiresAt || new Date(p.expiresAt) > now)
   );
 
+  const unlimited = usable.find((p) => p.planId.isUnlimited) || null;
+  // Newest purchase first.
+  const withCredits = usable.filter((p) => p.creditsLeft > 0);
+
+  if (!unlimited && withCredits.length === 0) {
+    throw new CreditError('NO_CREDITS', 'No credits remaining');
+  }
+  return { unlimited, withCredits };
+};
+
+/**
+ * Reserve one credit for a job.
+ *
+ * @param {string} rawUserId
+ * @param {import('mongoose').Types.ObjectId} rawJobId
+ * @param {Object} [spendable] - A result of findSpendablePlans read moments
+ *   ago, to avoid reading the plans twice. It may be stale by now; that is
+ *   safe, because the charge below re-checks the balance when it writes.
+ * @returns {Promise<{ userPlanId: import('mongoose').Types.ObjectId, isUnlimited: boolean }>}
+ * @throws {CreditError} When the user has no usable plan or no credits
+ */
+const reserveCredit = async (rawUserId, rawJobId, spendable) => {
+  const userId = toObjectId(rawUserId);
+  const jobId = toObjectId(rawJobId);
+  const { unlimited, withCredits } = spendable || await findSpendablePlans(userId);
+
   // An unlimited plan costs nothing, so prefer it over spending a credit.
-  const unlimited = usable.find((p) => p.planId.isUnlimited);
   if (unlimited) {
     return { userPlanId: unlimited._id, isUnlimited: true };
   }
 
-  // Newest purchase first. The decrement is conditional on a credit still
-  // being there at write time, so parallel uploads cannot share the last one;
-  // if a plan is drained between the read and the write, try the next.
-  for (const plan of usable.filter((p) => p.creditsLeft > 0)) {
+  // The decrement is conditional on a credit still being there at write
+  // time, so parallel uploads cannot share the last one; if a plan is drained
+  // between the read and the write, try the next.
+  for (const plan of withCredits) {
     const charged = await UserPlan.findOneAndUpdate(
       { _id: plan._id, userId, isActive: true, creditsLeft: { $gt: 0 } },
       { $inc: { creditsLeft: -1 }, $addToSet: { pendingJobs: jobId } },
@@ -111,6 +138,7 @@ const refundCredit = async (rawUserId, rawJobId) => {
 module.exports = {
   CreditError,
   toObjectId,
+  findSpendablePlans,
   reserveCredit,
   settleCredit,
   refundCredit

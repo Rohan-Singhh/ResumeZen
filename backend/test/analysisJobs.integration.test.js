@@ -178,6 +178,49 @@ suite('analysis jobs', () => {
     await service.idle();
   });
 
+  test('an account with nothing to spend is refused before any job is created', async () => {
+    const { service, calls } = tracked(makeService());
+    let jobsCreated = 0;
+    const original = AnalysisJob.create;
+    AnalysisJob.create = function counted(...args) {
+      jobsCreated += 1;
+      return original.apply(this, args);
+    };
+
+    try {
+      // No plan at all.
+      await assert.rejects(
+        service.submit({ userId, idempotencyKey: 'key-early-1', file }),
+        (error) => error instanceof CreditError && error.code === 'NO_PLAN'
+      );
+      // A plan, but its credits are spent.
+      await givePlan(0);
+      await assert.rejects(
+        service.submit({ userId, idempotencyKey: 'key-early-2', file }),
+        (error) => error instanceof CreditError && error.code === 'NO_CREDITS'
+      );
+    } finally {
+      AnalysisJob.create = original;
+    }
+
+    assert.equal(jobsCreated, 0, 'nothing was written and removed again');
+    assert.equal(await AnalysisJob.countDocuments({ userId }), 0);
+    assert.equal(calls.upload, 0);
+    assert.equal(calls.analyze, 0);
+  });
+
+  test('a repeat of an analysed file is still free with no credits left', async () => {
+    const plan = await givePlan(1);
+    const { service } = tracked(makeService());
+    await service.submit({ userId, idempotencyKey: 'key-freerepeat-1', file });
+    await service.idle();
+    assert.equal(await creditsLeft(plan), 0);
+
+    const repeat = await service.submit({ userId, idempotencyKey: 'key-freerepeat-2', file });
+    assert.equal(repeat.job.status, 'succeeded');
+    assert.equal(repeat.job.reuse, 'own');
+  });
+
   test('a failed analysis refunds the credit and deletes the upload', async () => {
     const plan = await givePlan(2);
     const { service, calls } = tracked(makeService({

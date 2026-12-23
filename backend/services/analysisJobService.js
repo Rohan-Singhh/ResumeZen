@@ -559,6 +559,12 @@ const createAnalysisJobService = (overrides = {}) => {
   };
 
   const admit = async ({ userId, idempotencyKey, file, fileHash }) => {
+    // Fail fast: an account with nothing to spend is refused here, before a
+    // job exists. This is only a look at the balance. The credit itself is
+    // still taken after the job is created, so that a credit is never taken
+    // without a record of what it paid for.
+    const spendable = await credits.findSpendablePlans(userId);
+
     let job;
     try {
       job = await AnalysisJob.create({
@@ -576,7 +582,7 @@ const createAnalysisJobService = (overrides = {}) => {
     }
 
     try {
-      const reservation = await credits.reserveCredit(userId, job._id);
+      const reservation = await credits.reserveCredit(userId, job._id, spendable);
       job.userPlanId = reservation.userPlanId;
       await job.save();
     } catch (error) {
