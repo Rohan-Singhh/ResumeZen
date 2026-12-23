@@ -30,9 +30,9 @@ export default function ResumeFileLink({ url, status, label = 'PDF', variant = '
 
   if (status === 'pending') {
     return (
-      <span className={`t-meta inline-flex items-center gap-2 ${className}`} role="status">
+      <output className={`t-meta inline-flex items-center gap-2 ${className}`}>
         <Spinner size={14} /> Saving file…
-      </span>
+      </output>
     );
   }
 

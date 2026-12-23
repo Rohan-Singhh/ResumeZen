@@ -242,9 +242,18 @@ const createAnalysisJobService = (overrides = {}) => {
    * @returns {Promise<Object|null>} The stored file, or null if there is none
    */
   const storeFile = (job, file) => {
-    const task = deps.uploadFile(file.buffer, file.name || 'resume.pdf').then(
-      async (stored) => {
-        const recorded = await AnalysisJob.updateOne(
+    const task = (async () => {
+      let stored;
+      try {
+        stored = await deps.uploadFile(file.buffer, file.name || 'resume.pdf');
+      } catch (error) {
+        console.error(`[job ${job._id}] could not store the file:`, error?.message || error);
+        return null;
+      }
+
+      let recorded = false;
+      try {
+        const result = await AnalysisJob.updateOne(
           { _id: job._id, status: { $in: ['processing', 'succeeded'] } },
           {
             $set: {
@@ -253,18 +262,17 @@ const createAnalysisJobService = (overrides = {}) => {
               'file.resourceType': stored.resourceType
             }
           }
-        ).then((result) => result.matchedCount === 1, () => false);
-        if (recorded) return stored;
-
-        console.warn(`[job ${job._id}] removing a file stored after the job ended`);
-        await deps.deleteUpload(stored.publicId, stored.resourceType || 'image');
-        return null;
-      },
-      (error) => {
-        console.error(`[job ${job._id}] could not store the file:`, error?.message || error);
-        return null;
+        );
+        recorded = result.matchedCount === 1;
+      } catch (error) {
+        console.error(`[job ${job._id}] could not record the stored file:`, error.message);
       }
-    );
+      if (recorded) return stored;
+
+      console.warn(`[job ${job._id}] removing a file stored after the job ended`);
+      await deps.deleteUpload(stored.publicId, stored.resourceType || 'image');
+      return null;
+    })();
     // Nothing on the request path waits for this; keep a handle for shutdown.
     trackCleanup(task);
     return task;
