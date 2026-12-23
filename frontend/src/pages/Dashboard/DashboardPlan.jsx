@@ -92,7 +92,7 @@ export default function DashboardPlan() {
       const result = await purchasePlan(plan._id);
 
       if (result.success) {
-        await fetchUserPlans(true);
+        // purchasePlan has already refreshed the balance.
         localStorage.setItem('planPurchased', Date.now().toString());
         toast(`${plan.name} is active. Your credits are ready.`);
       } else if (result.error?.includes('active subscription') || result.error?.includes('already subscribed') || result.error?.includes('existing plan')) {

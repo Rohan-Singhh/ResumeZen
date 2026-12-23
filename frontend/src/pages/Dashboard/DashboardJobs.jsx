@@ -1,6 +1,7 @@
-import React, { useState, useEffect, useMemo, useCallback } from 'react';
+import React, { useState, useMemo } from 'react';
 import { motion, AnimatePresence } from 'framer-motion';
 import axios from 'axios';
+import { useQuery } from '@tanstack/react-query';
 import {
   MapPinIcon,
   BanknotesIcon,
@@ -124,9 +125,6 @@ function JobCard({ job, isAiMatch, index }) {
 
 export default function DashboardJobs() {
   const navigate = useNavigate();
-  const [jobs, setJobs] = useState([]);
-  const [loading, setLoading] = useState(true);
-  const [loadError, setLoadError] = useState(false);
   const [matchError, setMatchError] = useState('');
   const [viewMode, setViewMode] = useState('all'); // 'all' or 'ai'
   const [aiJobs, setAiJobs] = useState([]);
@@ -142,25 +140,22 @@ export default function DashboardJobs() {
     (skillCount(userProfile) > 0 || userProfile.summary || userProfile.workExperience.length > 0)
   );
 
-  const fetchJobs = useCallback(async () => {
-    try {
-      setLoading(true);
-      setLoadError(false);
+  // Cached across visits to this page: listings change over hours, and the
+  // server caches them for fifteen minutes anyway.
+  const {
+    data: jobs = [],
+    isPending: loading,
+    isError: loadError,
+    refetch: fetchJobs
+  } = useQuery({
+    queryKey: ['jobs'],
+    queryFn: async () => {
       const response = await axios.get('/api/jobs');
-      if (response.data.success) {
-        setJobs(response.data.jobs);
-      } else {
-        setLoadError(true);
-      }
-    } catch (err) {
-      setLoadError(true);
-      console.error('Fetch error:', err);
-    } finally {
-      setLoading(false);
-    }
-  }, []);
-
-  useEffect(() => { fetchJobs(); }, [fetchJobs]);
+      if (!response.data.success) throw new Error('Job listing failed');
+      return response.data.jobs;
+    },
+    staleTime: 10 * 60 * 1000
+  });
 
   const handleAIMatch = async () => {
     if (!userProfile) return;

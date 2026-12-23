@@ -133,9 +133,8 @@ export default function DashboardWelcome() {
     setShowAnalysisModal(false);
     setAnalysisFileDetails(null);
     resetFileInput();
-    // A credit was either spent or refunded — keep the counter honest either way.
-    // ResumeAnalysisModal invalidates the history query itself on success.
-    fetchUserPlans();
+    // No refetch here: ResumeAnalysisModal refreshes the balance when the
+    // credit is taken and again if it is refunded, and the history on success.
   };
 
   const handleViewReport = (analysisResponse) => {

@@ -1,6 +1,7 @@
 import React, { useState, useEffect, useRef } from 'react';
 import { analyzeUploadResume, newIdempotencyKey } from '../../services/resumeService';
 import { useQueryClient } from '@tanstack/react-query';
+import { useAuth } from '../../context/AuthContext';
 import { motion } from 'framer-motion';
 import { CheckIcon } from '@heroicons/react/20/solid';
 import { ExclamationCircleIcon } from '@heroicons/react/24/outline';
@@ -51,6 +52,7 @@ function describeError(err) {
 
 export default function ResumeAnalysisModal({ fileDetails, open, onClose, onViewReport }) {
   const queryClient = useQueryClient();
+  const { fetchUserPlans } = useAuth();
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState(null);
   const [result, setResult] = useState(null);
@@ -99,11 +101,21 @@ export default function ResumeAnalysisModal({ fileDetails, open, onClose, onView
         if (requestRef.current.file !== fileDetails) {
           // The stage callback reads through a ref so a shared promise always
           // reports to the run that is currently on screen.
+          // The credit is taken when the upload is accepted, which is the
+          // first stage report. Refresh the balance then, once, so the counter
+          // is right while the analysis runs and after it succeeds.
+          let balanceRefreshed = false;
           requestRef.current = {
             file: fileDetails,
             promise: analyzeUploadResume(fileDetails.rawFile, {
               idempotencyKey: newIdempotencyKey(),
-              onStage: (stage) => stageHandlerRef.current?.(stage),
+              onStage: (stage) => {
+                if (!balanceRefreshed) {
+                  balanceRefreshed = true;
+                  fetchUserPlans();
+                }
+                stageHandlerRef.current?.(stage);
+              },
             }),
           };
         }
@@ -113,10 +125,10 @@ export default function ResumeAnalysisModal({ fileDetails, open, onClose, onView
         };
         const res = await requestRef.current.promise;
 
-        // Refresh history and credits whether or not the modal is still open,
-        // so a run left in the background still shows up on the dashboard.
+        // Refresh history whether or not the modal is still open, so a run
+        // left in the background still shows up on the dashboard. The balance
+        // was refreshed when the credit was taken and has not changed since.
         queryClient.invalidateQueries({ queryKey: ['resumeHistory'] });
-        queryClient.invalidateQueries({ queryKey: ['userPlans'] });
 
         if (!isCurrent()) return;
         if (res?.success && res?.data?.analysis?.structured) {
@@ -127,7 +139,8 @@ export default function ResumeAnalysisModal({ fileDetails, open, onClose, onView
           setError(res?.message || 'The analysis could not be completed. Please try again.');
         }
       } catch (err) {
-        queryClient.invalidateQueries({ queryKey: ['userPlans'] });
+        // A failed analysis is refunded; show the credit coming back.
+        fetchUserPlans();
         if (isCurrent()) setError(describeError(err));
       } finally {
         stopTimers();
@@ -136,7 +149,7 @@ export default function ResumeAnalysisModal({ fileDetails, open, onClose, onView
     })();
 
     return stopTimers;
-  }, [open, fileDetails, queryClient]);
+  }, [open, fileDetails, queryClient, fetchUserPlans]);
 
   // The finished report, read the same way the rest of the dashboard reads it
   const analysis = result ? normalizeAnalysis(result.data.analysis.structured) : null;
