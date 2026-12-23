@@ -10,7 +10,7 @@
 <p align="center">
   <a href="https://github.com/Rohan-Singhh/ResumeZen/actions/workflows/backend-tests.yml"><img src="https://github.com/Rohan-Singhh/ResumeZen/actions/workflows/backend-tests.yml/badge.svg" alt="Backend tests" /></a>
   <a href="https://sonarcloud.io/dashboard?id=Rohan-Singhh_ResumeZen"><img src="https://sonarcloud.io/api/project_badges/measure?project=Rohan-Singhh_ResumeZen&metric=alert_status" alt="Quality gate" /></a>
-  <img src="https://img.shields.io/badge/node-%E2%89%A5%2022.3-3c873a" alt="Node 22.3 or newer" />
+  <img src="https://img.shields.io/badge/node-22.x-3c873a" alt="Node 22" />
 </p>
 
 <p align="center">
@@ -323,7 +323,7 @@ curl http://localhost:5000/api/resume/jobs/$JOB_ID -H "x-auth-token: $TOKEN"
 
 ### Prerequisites
 
-- Node.js 22.3 or newer
+- Node.js 22 (22.3 or newer; later major versions are not supported yet)
 - A MongoDB database (Atlas, or `docker run -d -p 27017:27017 mongo:7`)
 - A [Firebase](https://console.firebase.google.com/) project with Google sign-in enabled
 - Accounts for [Cloudinary](https://cloudinary.com/), [OpenRouter](https://openrouter.ai/) and [OCR.space](https://ocr.space/OCRAPI)
