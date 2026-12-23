@@ -1,219 +1,214 @@
 /**
  * Resume Routes
  *
- * Two endpoints, both authenticated:
- *   POST /api/resume/analyze-upload — upload + OCR + AI analysis in one call
+ * All authenticated:
+ *   POST /api/resume/analyze-upload — accept a resume, return a job id (202)
+ *   GET  /api/resume/jobs/:id       — poll a job; carries the report when done
  *   GET  /api/resume/history        — the user's past analyses
  *
- * The previous unauthenticated helpers (/parse, /parse-url, /extract-text,
- * /analyze, /ai-analysis, /process) were removed: nothing in the app called
- * them, and they let anyone spend the project's OCR and OpenRouter quota.
+ * Analysis runs in the background (services/analysisJobService.js). The upload
+ * request only validates the file, reserves a credit and creates the job.
  */
 
+const crypto = require('node:crypto');
 const express = require('express');
-const router = express.Router();
+const mongoose = require('mongoose');
 const fileUpload = require('express-fileupload');
-const { extractResumeTextFromBuffer, analyzeExtraction } = require('../services/resumeParserService');
-const { uploadPdfFromBuffer } = require('../services/uploadService');
+const rateLimit = require('express-rate-limit');
+const defaultJobs = require('../services/analysisJobService');
+const { ServiceBusyError } = defaultJobs;
+const { CreditError } = require('../services/creditService');
+const { sniffFileType } = require('../services/fileType');
 const authMiddleware = require('../middleware/authMiddleware');
-const UserPlan = require('../models/UserPlan');
 const ResumeAnalysis = require('../models/ResumeAnalysis');
 
 const MAX_UPLOAD_BYTES = 5 * 1024 * 1024; // 5MB
 
-const VALID_MIME_TYPES = [
-  'application/pdf',
-  'image/png',
-  'image/jpeg',
-  'image/jpg'
-];
-
-// Middleware for handling file uploads
-router.use(fileUpload({
-  useTempFiles: false, // Avoid disk I/O, keep files in RAM
-  limits: { fileSize: MAX_UPLOAD_BYTES },
+// Parses the multipart body into RAM. Mounted on the upload route only, and
+// after authentication, so an anonymous caller cannot make the server buffer
+// megabytes before being turned away.
+const parseUpload = fileUpload({
+  useTempFiles: false,
+  limits: { fileSize: MAX_UPLOAD_BYTES, files: 1 },
   abortOnLimit: true
-}));
+});
+
+// Each analysis costs a model call. Credits bound the total, this bounds the
+// rate for a single account (unlimited plans included).
+const analyzeLimiter = rateLimit({
+  windowMs: 10 * 60 * 1000,
+  max: 20,
+  standardHeaders: true,
+  legacyHeaders: false,
+  keyGenerator: (req) => `analyze:${req.user.userId}`,
+  message: { success: false, message: 'Too many analyses in a short time. Please wait a few minutes.' }
+});
+
+// Job polling is exempt from the global per-IP limit (config/middleware/
+// rateLimit.js) and bounded per account here. A client polling every two
+// seconds makes 300 requests in ten minutes; this allows a few jobs at once.
+const pollLimiter = rateLimit({
+  windowMs: 10 * 60 * 1000,
+  max: 900,
+  standardHeaders: true,
+  legacyHeaders: false,
+  keyGenerator: (req) => `poll:${req.user.userId}`,
+  message: { success: false, message: 'Too many status checks. Please wait a moment.' }
+});
+
+const IDEMPOTENCY_KEY = /^[A-Za-z0-9_-]{8,128}$/;
 
 /**
- * Upload + Process directly from RAM
- * POST /api/resume/analyze-upload
+ * The key that makes a retried upload resolve to the original job. Clients
+ * send one per upload attempt; a request without a valid key gets a fresh one,
+ * which simply means it cannot be de-duplicated.
  */
-router.post('/analyze-upload', authMiddleware, async (req, res) => {
-  // Replaced with the real refund once a credit has been deducted, so the
-  // catch-all below can return the credit for unexpected errors too.
-  let refundCredit = async () => {};
+const idempotencyKeyFor = (req) => {
+  const supplied = req.get('Idempotency-Key');
+  return supplied && IDEMPOTENCY_KEY.test(supplied) ? supplied : crypto.randomUUID();
+};
 
-  try {
-    if (!req.files || !req.files.resume) {
-      return res.status(400).json({ success: false, message: 'No resume file uploaded' });
-    }
+/**
+ * The polling payload. When the job has succeeded it carries the report in the
+ * same shape the dashboard already reads (`data.analysis.structured`).
+ */
+const serializeJob = (job, report = null) => {
+  const body = {
+    success: job.status !== 'failed',
+    jobId: job._id,
+    status: job.status,
+    stage: job.stage
+  };
 
-    const file = req.files.resume;
-    const userId = req.user.userId;
+  if (job.status === 'failed') {
+    body.code = job.error?.code || 'ANALYSIS_FAILED';
+    body.message = job.error?.message || 'The analysis could not be completed.';
+    body.httpStatus = job.error?.httpStatus || 422;
+  }
 
-    if (!VALID_MIME_TYPES.includes(file.mimetype)) {
-      return res.status(400).json({
-        success: false,
-        message: 'Only PDF and image files (PNG, JPG) are allowed'
-      });
-    }
+  if (job.status === 'succeeded' && report) {
+    body.message = 'Resume processed successfully';
+    body.resumeAnalysisId = report._id;
+    body.data = {
+      analysis: { structured: report, model: report.aiModel || null },
+      resumeAnalysisId: report._id
+    };
+    body.fileInfo = { url: report.resumeUrl, publicId: job.file?.publicId || null };
+  }
 
-    // 1. Verify and deduct credit BEFORE uploading to save Cloudinary storage and bandwidth
-    const userPlans = await UserPlan.find({ userId, isActive: true }).populate('planId').sort({ purchasedAt: -1 });
-    if (!userPlans || userPlans.length === 0) {
-      return res.status(403).json({ success: false, message: 'No active plan found' });
-    }
+  return body;
+};
 
-    const now = new Date();
-    const candidate = userPlans.find(p =>
-      p.planId && (!p.expiresAt || new Date(p.expiresAt) > now) && (p.planId.isUnlimited || p.creditsLeft > 0)
-    );
+/**
+ * Build the router around a job service. The service is a parameter so tests
+ * can exercise the HTTP contract without calling storage or a model.
+ *
+ * @param {Object} jobs - Analysis job service
+ * @returns {express.Router}
+ */
+const createResumeRouter = (jobs = defaultJobs) => {
+  const router = express.Router();
 
-    if (!candidate) {
-      return res.status(403).json({ success: false, message: 'No credits remaining' });
-    }
-
-    const isUnlimited = Boolean(candidate.planId.isUnlimited);
-    const planCreditCap = Number(candidate.planId.credits ?? 0);
-
-    // Deduct credit atomically: creditsLeft must still be > 0 at write time,
-    // so parallel uploads can never both consume the same last credit (the
-    // old find -> modify -> save pattern allowed exactly that race).
-    let userPlan = candidate;
-    if (!isUnlimited) {
-      userPlan = await UserPlan.findOneAndUpdate(
-        {
-          _id: candidate._id,
-          userId,
-          isActive: true,
-          creditsLeft: { $gt: 0 }
-        },
-        { $inc: { creditsLeft: -1 } },
-        { new: true }
-      );
-      if (!userPlan) {
-        return res.status(403).json({ success: false, message: 'No credits remaining' });
+  /**
+   * Submit a resume for analysis
+   * POST /api/resume/analyze-upload
+   *
+   * Responds 202 with a job id. Sending the same Idempotency-Key again returns
+   * the same job without charging another credit.
+   */
+  router.post('/analyze-upload', authMiddleware, analyzeLimiter, parseUpload, async (req, res) => {
+    try {
+      const file = req.files?.resume;
+      if (!file || Array.isArray(file)) {
+        return res.status(400).json({ success: false, message: 'No resume file uploaded' });
       }
-      console.log(`[analyze-upload] Deducted 1 credit for user ${userId}.`);
-    }
 
-    // Refund helper — every failure path below must go through this.
-    // Atomic increment capped at the plan's original credit count so repeated
-    // failures cannot push credits above what was purchased, and guarded so a
-    // failure that refunds and then throws is not refunded a second time.
-    let refunded = false;
-    const refund = async (reason) => {
-      if (isUnlimited || refunded) return;
-      refunded = true;
-      await UserPlan.updateOne(
-        { _id: userPlan._id, userId, isActive: true, creditsLeft: { $lt: planCreditCap } },
-        { $inc: { creditsLeft: 1 } }
-      );
-      console.log(`[analyze-upload] Refunded 1 credit for user ${userId}: ${reason}`);
-    };
-    refundCredit = refund;
+      // Decide what the file is from its bytes; file.mimetype is client-supplied.
+      const fileType = sniffFileType(file.data);
+      if (!fileType) {
+        return res.status(400).json({
+          success: false,
+          message: 'Only PDF and image files (PNG, JPG) are allowed'
+        });
+      }
 
-    // express-fileupload only populates req.body when the multipart form has
-    // non-file text fields. The client may send just the file, so req.body can
-    // be undefined here — default it before reading options.
-    const body = req.body || {};
-    const options = {
-      language: body.language || 'eng',
-      scale: body.scale !== 'false',
-      isTable: body.isTable === 'true',
-      engine: body.engine ? parseInt(body.engine, 10) : 2,
-      model: body.model,
-      userId,
-      planId: userPlan._id
-    };
+      const { job } = await jobs.submit({
+        userId: req.user.userId,
+        idempotencyKey: idempotencyKeyFor(req),
+        file: {
+          buffer: file.data,
+          name: file.name || `resume.${fileType.ext}`,
+          mime: fileType.mime,
+          size: file.size
+        }
+      });
 
-    // 2. Upload to Cloudinary and OCR the buffer concurrently.
-    // OCR no longer needs the Cloudinary URL — it reads the bytes we already
-    // hold — so the upload is off the critical path.
-    const [uploadSettled, extractionSettled] = await Promise.allSettled([
-      uploadPdfFromBuffer(file.data, file.name || 'resume.pdf'),
-      extractResumeTextFromBuffer(file.data, file.mimetype, options)
-    ]);
-
-    if (uploadSettled.status === 'rejected') {
-      await refund('Cloudinary upload failed');
-      throw new Error('Cloudinary upload failed: ' + uploadSettled.reason?.message);
-    }
-    const uploadResult = uploadSettled.value;
-
-    if (extractionSettled.status === 'rejected' || !extractionSettled.value.success) {
-      const reason = extractionSettled.status === 'rejected'
-        ? extractionSettled.reason?.message
-        : extractionSettled.value.error;
-      await refund('OCR failed');
-      return res.status(422).json({
+      res.set('Location', `/api/resume/jobs/${job._id}`);
+      return res.status(202).json(serializeJob(job));
+    } catch (error) {
+      if (error instanceof CreditError) {
+        return res.status(403).json({ success: false, code: error.code, message: error.message });
+      }
+      if (error instanceof ServiceBusyError) {
+        return res.status(503).set('Retry-After', '30').json({ success: false, code: 'BUSY', message: error.message });
+      }
+      console.error('Analyze-upload error:', error);
+      // The cause is in the server log; internal error text stays off the wire.
+      return res.status(500).json({
         success: false,
-        message: 'Failed to read text from your resume',
-        error: reason
+        message: 'Something went wrong while submitting your resume. No credit was used.'
       });
     }
+  });
 
-    // 3. Analyze the extracted text
-    const processResult = await analyzeExtraction(extractionSettled.value, {
-      ...options,
-      resumeUrl: uploadResult.secure_url
-    });
+  /**
+   * Poll an analysis job
+   * GET /api/resume/jobs/:id
+   */
+  router.get('/jobs/:id', authMiddleware, pollLimiter, async (req, res) => {
+    try {
+      if (!mongoose.isValidObjectId(req.params.id)) {
+        return res.status(404).json({ success: false, message: 'Job not found' });
+      }
 
-    if (!processResult.success) {
-      await refund('analysis failed');
-      return res.status(422).json({
-        success: false,
-        message: 'Failed to process resume',
-        error: processResult.error
-      });
+      // Scoped to the caller: another user's job id is indistinguishable from a
+      // missing one.
+      const found = await jobs.getForUser(req.params.id, req.user.userId);
+      if (!found) {
+        return res.status(404).json({ success: false, message: 'Job not found' });
+      }
+
+      res.set('Cache-Control', 'no-store');
+      return res.status(200).json(serializeJob(found.job, found.report));
+    } catch (error) {
+      console.error('Error fetching analysis job:', error);
+      return res.status(500).json({ success: false, message: 'Error fetching analysis status' });
     }
+  });
 
-    return res.status(200).json({
-      success: true,
-      message: 'Resume processed successfully',
-      data: processResult.data,
-      fileInfo: {
-        url: uploadResult.secure_url,
-        publicId: uploadResult.public_id
-      },
-      resumeAnalysisId: processResult.data.resumeAnalysisId || null
-    });
+  /**
+   * Get resume analysis history for the authenticated user
+   * GET /api/resume/history
+   * Returns all ResumeAnalysis records for the user, most recent first
+   */
+  router.get('/history', authMiddleware, async (req, res) => {
+    try {
+      const userId = req.user.userId;
+      // Exclude `raw` (the full AI response blob) — it is debug-only and dominates
+      // the payload. `.lean()` skips Mongoose document hydration for a read-only list.
+      const history = await ResumeAnalysis.find({ userId })
+        .select('-raw')
+        .sort({ createdAt: -1 })
+        .lean();
+      return res.status(200).json({ success: true, data: history });
+    } catch (error) {
+      console.error('Error fetching resume analysis history:', error);
+      return res.status(500).json({ success: false, message: 'Error fetching history' });
+    }
+  });
 
-  } catch (error) {
-    console.error('Analyze-Upload error:', error);
-    // e.g. analyzeExtraction throwing instead of returning success: false —
-    // previously the user lost the credit in this case.
-    await refundCredit('unexpected error').catch((refundError) => {
-      console.error('[analyze-upload] Refund failed:', refundError);
-    });
-    return res.status(500).json({
-      success: false,
-      message: 'Error during analyze and upload',
-      error: error.message
-    });
-  }
-});
+  return router;
+};
 
-/**
- * Get resume analysis history for the authenticated user
- * GET /api/resume/history
- * Returns all ResumeAnalysis records for the user, most recent first
- */
-router.get('/history', authMiddleware, async (req, res) => {
-  try {
-    const userId = req.user.userId;
-    // Exclude `raw` (the full AI response blob) — it is debug-only and dominates
-    // the payload. `.lean()` skips Mongoose document hydration for a read-only list.
-    const history = await ResumeAnalysis.find({ userId })
-      .select('-raw')
-      .sort({ createdAt: -1 })
-      .lean();
-    return res.status(200).json({ success: true, data: history });
-  } catch (error) {
-    console.error('Error fetching resume analysis history:', error);
-    return res.status(500).json({ success: false, message: 'Error fetching history', error: error.message });
-  }
-});
-
-module.exports = router;
+module.exports = createResumeRouter();
+module.exports.createResumeRouter = createResumeRouter;

@@ -19,7 +19,12 @@ const configureRateLimit = (app) => {
     // Skip rate limiting for some low-risk endpoints
     skip: (req) => {
       // Allow unlimited access to static and public endpoints
-      return req.path === '/';
+      if (req.path === '/') return true;
+      // Polling an analysis job is many small requests by design. It has its
+      // own per-account limit (routes/resumeRoutes.js) so that waiting for a
+      // report cannot use up the allowance for the rest of the API, or for
+      // everyone else behind the same IP.
+      return req.method === 'GET' && req.path.startsWith('/api/resume/jobs/');
     }
   });
   

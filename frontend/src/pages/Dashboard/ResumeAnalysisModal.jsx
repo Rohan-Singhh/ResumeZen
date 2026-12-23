@@ -1,5 +1,5 @@
 import React, { useState, useEffect, useRef } from 'react';
-import { analyzeUploadResume } from '../../services/resumeService';
+import { analyzeUploadResume, newIdempotencyKey } from '../../services/resumeService';
 import { useQueryClient } from '@tanstack/react-query';
 import { motion } from 'framer-motion';
 import { CheckIcon } from '@heroicons/react/20/solid';
@@ -13,15 +13,19 @@ import { normalizeAnalysis } from '../../utils/analysisSchema';
 import { verdictFor } from '../../components/report/verdict';
 import { ease } from '../../utils/motion';
 
-// Rough stage timings. The request is a single call, so these are estimates
-// that keep the wait legible, not live server progress.
+// The steps mirror the stages the server reports for the analysis job, so the
+// list shows real progress rather than an estimate.
 const STEPS = [
-  { label: 'Uploading resume', at: 0 },
-  { label: 'Reading text from PDF', at: 1500 },
-  { label: 'Analyzing with AI', at: 3500 },
-  { label: 'Scoring ATS match', at: 6000 },
-  { label: 'Writing your report', at: 8000 },
+  { label: 'Uploading resume', stage: 'queued' },
+  { label: 'Reading your resume', stage: 'extracting' },
+  { label: 'Analyzing with AI', stage: 'analyzing' },
+  { label: 'Writing your report', stage: 'saving' },
 ];
+
+const stepForStage = (stage) => {
+  if (stage === 'done') return STEPS.length - 1;
+  return STEPS.findIndex((step) => step.stage === stage);
+};
 
 /** Turn an analyze-upload failure into something a user can act on. */
 function describeError(err) {
@@ -29,14 +33,20 @@ function describeError(err) {
     return "We couldn't reach the server. Check your connection and try again.";
   }
   const { status, data } = err.response;
-  if (status === 403) return "You don't have any credits left. Choose a plan to keep analyzing.";
-  if (status === 429) return 'Too many requests right now. Please wait a minute and try again.';
-  if (status === 400) return data?.message || "This file couldn't be processed. Try a different PDF.";
-  if (status === 422 && /read text/i.test(data?.message || '')) {
-    return "We couldn't read any text from this PDF. If it's a scanned image, export a text-based PDF and try again. No credit was used.";
+  const code = data?.code;
+  if (code === 'NOT_A_RESUME') {
+    return "This doesn't look like a resume. Upload one with sections such as experience, education and skills. No credit was used.";
   }
-  if (status === 422) return "The analysis couldn't be completed. No credit was used — please try again.";
-  return 'Something went wrong on our side. No credit was used — please try again in a minute.';
+  if (code === 'UNREADABLE') {
+    return "We couldn't read any text from this file. If it's a scanned image, export a text-based PDF and try again. No credit was used.";
+  }
+  if (code === 'STILL_RUNNING') return data.message;
+  if (status === 403) return "You don't have any credits left. Choose a plan to keep analyzing.";
+  if (status === 429) return 'Too many requests right now. Please wait a few minutes and try again.';
+  if (status === 400 || status === 413) return data?.message || "This file couldn't be processed. Try a different PDF under 5 MB.";
+  if (status === 503) return "We couldn't finish the analysis right now. No credit was used. Please try again in a minute.";
+  if (status === 422) return "The analysis couldn't be completed. No credit was used. Please try again.";
+  return 'Something went wrong on our side. No credit was used. Please try again in a minute.';
 }
 
 export default function ResumeAnalysisModal({ fileDetails, open, onClose, onViewReport }) {
@@ -47,13 +57,14 @@ export default function ResumeAnalysisModal({ fileDetails, open, onClose, onView
   const [progress, setProgress] = useState(0);
   const [currentStep, setCurrentStep] = useState(0);
 
-  // Each run gets an id. Closing the modal mid-analysis lets the request finish
+  // Each run gets an id. Closing the modal mid-analysis lets the job finish
   // in the background; a late response must not leak into the next run's UI.
   const runIdRef = useRef(0);
 
   // One request per file. StrictMode (dev) runs effects twice, which used to
   // send two uploads and spend two credits; re-runs now await the same promise.
   const requestRef = useRef({ file: null, promise: null });
+  const stageHandlerRef = useRef(null);
 
   useEffect(() => {
     if (!open || !fileDetails) {
@@ -79,21 +90,27 @@ export default function ResumeAnalysisModal({ fileDetails, open, onClose, onView
     const progressInterval = setInterval(() => {
       setProgress(prev => (prev >= 95 ? 95 : prev + Math.max(1, (95 - prev) * 0.08)));
     }, 350);
-    const stepTimers = STEPS.slice(1).map((step, i) =>
-      setTimeout(() => setCurrentStep(i + 1), step.at)
-    );
-    const stopTimers = () => {
-      clearInterval(progressInterval);
-      stepTimers.forEach(clearTimeout);
-    };
+    const stopTimers = () => clearInterval(progressInterval);
 
     (async () => {
       try {
         // No model override — the backend's DEFAULT_MODEL (aiAnalysisService.js)
         // is the single source of truth for which model to use.
         if (requestRef.current.file !== fileDetails) {
-          requestRef.current = { file: fileDetails, promise: analyzeUploadResume(fileDetails.rawFile) };
+          // The stage callback reads through a ref so a shared promise always
+          // reports to the run that is currently on screen.
+          requestRef.current = {
+            file: fileDetails,
+            promise: analyzeUploadResume(fileDetails.rawFile, {
+              idempotencyKey: newIdempotencyKey(),
+              onStage: (stage) => stageHandlerRef.current?.(stage),
+            }),
+          };
         }
+        stageHandlerRef.current = (stage) => {
+          const step = stepForStage(stage);
+          if (step >= 0 && isCurrent()) setCurrentStep((prev) => Math.max(prev, step));
+        };
         const res = await requestRef.current.promise;
 
         // Refresh history and credits whether or not the modal is still open,

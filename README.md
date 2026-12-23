@@ -1,379 +1,392 @@
 <div align="center">
 
-# <strong>RESUMEZEN</strong>
+# ResumeZen
 
-*Transforming resumes, empowering career journeys effortlessly.*
+**Read your resume the way a recruiter will.**
 
-<p>
-  <img src="https://img.shields.io/github/last-commit/Rohan-Singhh/ResumeZen?style=for-the-badge" />
-  <img src="https://img.shields.io/github/languages/top/Rohan-Singhh/ResumeZen?style=for-the-badge&color=blue" />
-  <img src="https://img.shields.io/github/languages/count/Rohan-Singhh/ResumeZen?style=for-the-badge&color=blueviolet" />
-  <img src="https://img.shields.io/github/repo-size/Rohan-Singhh/ResumeZen?style=for-the-badge&color=informational" />
-</p>
+Upload a resume and get a scored report: what a recruiter would flag, which
+claims have no numbers behind them, and the keywords an applicant tracking
+system expects but never finds.
 
----
+[Live app](https://resume-zen.vercel.app) · [How an analysis works](#how-an-analysis-works) · [Architecture](#architecture) · [Run it locally](#running-locally)
 
-### <em>Built with the tools and technologies:</em>
+[![Backend tests](https://github.com/Rohan-Singhh/ResumeZen/actions/workflows/backend-tests.yml/badge.svg)](https://github.com/Rohan-Singhh/ResumeZen/actions/workflows/backend-tests.yml)
+![Node](https://img.shields.io/badge/node-%E2%89%A5%2022.3-3c873a)
+![Last commit](https://img.shields.io/github/last-commit/Rohan-Singhh/ResumeZen)
 
-<p>
-  <img src="https://img.shields.io/badge/Express-000000?style=for-the-badge&logo=express&logoColor=white" />
-  <img src="https://img.shields.io/badge/JSON-333?style=for-the-badge&logo=json&logoColor=white" />
-  <img src="https://img.shields.io/badge/Vercel-000?style=for-the-badge&logo=vercel&logoColor=white" />
-  <img src="https://img.shields.io/badge/npm-CB3837?style=for-the-badge&logo=npm&logoColor=white" />
-  <img src="https://img.shields.io/badge/Autoprefixer-DD3735?style=for-the-badge&logo=autoprefixer&logoColor=white" />
-  <img src="https://img.shields.io/badge/Mongoose-880000?style=for-the-badge&logo=mongoose&logoColor=white" />
-  <img src="https://img.shields.io/badge/Firebase-FFCA28?style=for-the-badge&logo=firebase&logoColor=black" />
-  <img src="https://img.shields.io/badge/PostCSS-DD3A0A?style=for-the-badge&logo=postcss&logoColor=white" />
-  <img src="https://img.shields.io/badge/.ENV-8D6748?style=for-the-badge" />
-  <img src="https://img.shields.io/badge/JavaScript-F7DF1E?style=for-the-badge&logo=javascript&logoColor=black" />
-  <img src="https://img.shields.io/badge/Nodemon-76D04B?style=for-the-badge&logo=nodemon&logoColor=white" />
-  <img src="https://img.shields.io/badge/React-61DAFB?style=for-the-badge&logo=react&logoColor=black" />
-  <img src="https://img.shields.io/badge/Docker-2496ED?style=for-the-badge&logo=docker&logoColor=white" />
-  <img src="https://img.shields.io/badge/Cloudinary-3448C5?style=for-the-badge&logo=cloudinary&logoColor=white" />
-  <img src="https://img.shields.io/badge/Vite-646CFF?style=for-the-badge&logo=vite&logoColor=white" />
-  <img src="https://img.shields.io/badge/ESLint-4B32C3?style=for-the-badge&logo=eslint&logoColor=white" />
-  <img src="https://img.shields.io/badge/Axios-5A29E4?style=for-the-badge&logo=axios&logoColor=white" />
-  <img src="https://img.shields.io/badge/date-fns-FF5A5F?style=for-the-badge" />
-</p>
+<img src="docs/images/landing.jpg" alt="ResumeZen landing page: an annotated sample resume next to its score breakdown" width="100%" />
 
 </div>
 
----
+## What it does
 
-## Table of Contents
+- **Scores a resume on six dimensions** (impact, keyword alignment, technical
+  depth, ATS parseability, clarity, risk signals) and combines them into one
+  overall score with a fixed, documented formula.
+- **Explains the score.** Each report lists the lines a recruiter would stop
+  at, weak verbs, claims with no metric, and a suggested rewrite for each.
+- **Reads the file the way an ATS does**, from the PDF's own text layer. Scans
+  and images fall back to OCR.
+- **Matches open roles** from public job boards against the skills and
+  experience found in the resume.
+- **Keeps a history**, so a second upload shows which part of the score moved.
+- **Runs on credits.** One analysis costs one credit, and a failed analysis is
+  refunded automatically.
 
-- [Overview](#overview)
-- [Features](#features)
-- [Tech Stack](#tech-stack)
-- [Architecture](#architecture)
-- [Getting Started](#getting-started)
-- [External Services Setup](#external-services-setup)
-- [Development Information](#development-information)
-- [Testing](#testing)
-- [Deployment](#deployment)
-- [Environment Variables Guide](#environment-variables-guide)
-- [License](#license)
-- [Contact](#contact)
+## How an analysis works
 
----
+An analysis takes anywhere from a few seconds to over a minute, depending on
+which model answers. That is too long to hold an HTTP request open, so the
+upload returns immediately with a job id and the work happens in the
+background.
 
-## 🚀 Overview
+```mermaid
+sequenceDiagram
+    autonumber
+    actor U as User
+    participant C as React client
+    participant A as Express API
+    participant W as Worker
+    participant M as MongoDB
+    participant X as Cloudinary · OCR · OpenRouter
 
-ResumeZen helps students create ATS-friendly resumes that stand out to employers. Our platform uses artificial intelligence to analyze resumes, provide real-time feedback, and offer specific suggestions for improvement.
+    U->>C: Choose a resume
+    C->>A: POST /api/resume/analyze-upload (Idempotency-Key)
+    Note over A: Verify JWT, then identify the file by its bytes
+    A->>M: Create job, unique per user and key
+    A->>M: Reserve credit: decrement and record the job id in one update
+    A-->>C: 202 Accepted with jobId
+    A-)W: Enqueue
 
----
+    par
+        W->>X: Store the file in Cloudinary
+    and
+        W->>X: Extract text: PDF text layer, OCR only as fallback
+    end
+    Note over W: Refuse documents that are not resumes
+    W->>X: Call the model chain, hard deadline per model
+    X-->>W: Scores for six dimensions
+    Note over W: Validate the reply, compute the overall score
+    W->>M: Save report, mark job succeeded, settle credit
 
-## ✨ Features
+    loop every 2 to 5 seconds
+        C->>A: GET /api/resume/jobs/:id
+        A-->>C: Current stage, then the report
+    end
+    C-->>U: Scored report
+```
 
-- **ATS Analysis**: Score your resume against Applicant Tracking Systems using AI
-- **Smart Suggestions**: Get actionable feedback to improve your resume content and format
-- **PDF Processing**: Upload and process PDF resumes with OCR text extraction
-- **Resume Storage**: Securely store and manage multiple resume versions
-- **User Dashboard**: Track improvement history and access analysis reports
-- **Subscription Plans**: Flexible pricing options for different user needs
-- **Modern UI**: Responsive design with smooth animations and transitions
+### Job lifecycle
 
----
+Every job ends in exactly one of two states, and each has a guaranteed side
+effect: a succeeded job keeps its credit spent, a failed job gets it back.
 
-## 🛠️ Tech Stack
+```mermaid
+stateDiagram-v2
+    direction LR
+    [*] --> queued: upload accepted,<br/>credit reserved
+    queued --> processing: worker slot free
+    processing --> succeeded: report saved
+    processing --> failed: unreadable · not a resume ·<br/>models unavailable · error
+    queued --> failed: shutdown
+    processing --> failed: shutdown · heartbeat lost
 
-### Frontend
-- [React.js](https://react.dev/) - User interface library
-- [Vite](https://vitejs.dev/) - Next generation frontend tooling
-- [Tailwind CSS](https://tailwindcss.com/) - Utility-first CSS framework
-- [Firebase](https://firebase.google.com/) - Authentication and client-side services
-- [React Router](https://reactrouter.com/) - Navigation and routing
-- [Framer Motion](https://www.framer.com/motion/) - Animation library
-- [Axios](https://axios-http.com/) - HTTP client
-- [Context API](https://react.dev/reference/react/useContext) - State management
+    succeeded --> [*]: credit settled
+    failed --> [*]: credit refunded,<br/>file and report removed
+```
 
-### Backend
-- [Node.js](https://nodejs.org/) - JavaScript runtime
-- [Express](https://expressjs.com/) - Web framework for Node.js
-- [MongoDB](https://www.mongodb.com/) - NoSQL database
-- [Mongoose](https://mongoosejs.com/) - MongoDB object modeling
-- [Firebase Admin SDK](https://firebase.google.com/docs/admin/setup) - Server-side Firebase integration
-- [JWT](https://jwt.io/) - JSON Web Tokens for authentication
-- [Helmet](https://helmetjs.github.io/) - Secure HTTP headers
+### How the score is computed
 
-### External Services
-- [OpenRouter AI](https://openrouter.ai/) - AI analysis for resume content
-- [Cloudinary](https://cloudinary.com/) - Cloud storage for resume files
-- [OCR Space](https://ocr.space/) - Optical Character Recognition for text extraction
-- [Firebase Authentication](https://firebase.google.com/products/auth) - User authentication
+The model grades each dimension from 0 to 100 and nothing else. The overall
+score, the verdict and the risk level are computed on the server, so the same
+sub-scores always produce the same result regardless of which model answered.
 
----
+| Dimension | Weight |
+|---|---|
+| Impact and ownership | 25% |
+| Keyword alignment | 20% |
+| Technical depth | 20% |
+| ATS parseability | 15% |
+| Clarity | 10% |
+| Risk signals | 10% |
 
-## 🏗️ Architecture
+| Overall score | Verdict | Hiring risk |
+|---|---|---|
+| 75 – 100 | Pass | Low |
+| 60 – 74 | Borderline | Medium |
+| below 60 | Reject | High |
 
-### Backend Services
+If a model leaves out one of the optional dimensions, the remaining weights
+are renormalised instead of counting the gap as zero.
 
-- **Authentication Service**: Firebase-based authentication with JWT tokens
-- **Upload Service**: Resume file processing and Cloudinary integration
-- **OCR Service**: Text extraction from PDF files
-- **AI Analysis Service**: Resume evaluation using OpenRouter AI
-- **Resume Parser Service**: Structured data extraction from resumes
-- **Plan/Subscription Service**: User plan management
+## Architecture
 
-### Frontend Structure
+```mermaid
+flowchart TB
+    user([Browser])
+    spa["React SPA · Vite, Tailwind, TanStack Query<br/><i>Vercel</i>"]
 
-- **Authentication Context**: User authentication state management
-- **Dashboard**: Central user interface with sidebar navigation
-- **Resume Analysis Components**: AI-powered resume evaluation
-- **Plan Selection**: Subscription management
-- **Profile Management**: User profile settings
-- **PDF Utils**: Utilities for handling PDF documents
+    subgraph node ["Node.js service · Render · single instance"]
+        direction LR
+        api["Express API<br/>JWT auth · rate limits · validation"]
+        worker["Analysis worker<br/>bounded queue · heartbeat · reaper"]
+        api -- "enqueue job" --> worker
+    end
 
----
+    db[("MongoDB Atlas<br/>users · plans · jobs · reports")]
 
-## 📝 Getting Started
+    subgraph ext ["External services"]
+        direction LR
+        fb["Firebase Auth"]
+        cdn["Cloudinary<br/>resume files"]
+        ocr["OCR.space<br/>scans, images"]
+        llm["OpenRouter<br/>model chain"]
+        boards["Job boards<br/>3 public APIs"]
+    end
+
+    user --> spa
+    spa -- "REST, JWT" --> api
+    spa -. "sign-in" .-> fb
+    api -. "verify ID token" .-> fb
+    api --> db
+    worker --> db
+    worker --> cdn
+    worker --> ocr
+    worker --> llm
+    api --> boards
+```
+
+The API and the worker are the same Node.js process. Sign-in goes through
+Firebase; the API verifies the Firebase ID token once and issues its own JWT,
+which every later request carries in the `x-auth-token` header.
+
+## Design decisions
+
+These are the choices that shaped the analysis pipeline, and why each was made.
+
+| Problem | Decision |
+|---|---|
+| A retried upload could be charged twice | The client sends an `Idempotency-Key`. `(userId, key)` is unique in the database, so a retry resolves to the original job. |
+| Two uploads racing for the last credit | The decrement is a conditional update (`creditsLeft > 0`), so only one can win. |
+| A refund must happen exactly once, without multi-document transactions | The decrement and the job id are written to the plan in a single update. A refund is conditional on that id still being present, so repeating it is harmless. |
+| A crash between "mark failed" and "refund" | Two writes are never atomic. A job stays `finalized: false` until its side effects are confirmed, and a reaper repeats them. |
+| A deploy landing mid-analysis | Workers heartbeat. On `SIGTERM` running jobs get a grace period, then are failed and refunded. Jobs whose heartbeat stops are recovered by the reaper. |
+| A slow model holding a request open | Each model call has a wall-clock deadline enforced with an abort signal. A socket-idle timeout alone is defeated by keep-alive bytes. |
+| A model returning valid JSON that is not a report | The reply is validated against a schema. An invalid reply counts as a failed model and the chain moves on. |
+| Too many uploads at once | Bounded concurrency and a bounded queue. Beyond that the upload gets a `503` instead of being buffered in memory. |
+
+**Why an in-process worker instead of a queue service.** The app runs as one
+instance and the uploaded file is held in memory, so a broker would add
+infrastructure without adding durability. Job state lives in MongoDB behind
+conditional updates, which means the worker can move behind a real queue later
+without changing the HTTP contract.
+
+## Tech stack
+
+| Layer | Technology |
+|---|---|
+| Frontend | React 18, Vite, Tailwind CSS, TanStack Query, React Router, Framer Motion |
+| Backend | Node.js 22, Express 5, Mongoose, Zod |
+| Database | MongoDB (Atlas) |
+| Auth | Firebase Authentication (Google, phone) and server-issued JWTs |
+| Files | Cloudinary |
+| Text extraction | `pdf-parse` for the PDF text layer, OCR.space as fallback |
+| Models | OpenRouter, with a configurable fallback chain |
+| Tests and CI | `node:test`, GitHub Actions with a MongoDB service, SonarCloud |
+| Hosting | Vercel (frontend), Render (backend) |
+
+## Project structure
+
+```
+backend/
+  config/          app wiring: middleware, routes, database, error handlers
+  middleware/      JWT auth, request validation
+  models/          Mongoose schemas (AnalysisJob, ResumeAnalysis, UserPlan, ...)
+  routes/          HTTP endpoints
+  services/
+    analysisJobService.js     background jobs: worker, reaper, shutdown
+    creditService.js          reserve, settle and refund credits
+    textExtractionService.js  PDF text layer first, OCR as fallback
+    aiAnalysisService.js      model chain with deadlines and fallbacks
+    analysisSchema.js         validation of model output, scoring
+    resumeText.js             length cap, "is this a resume" check
+    fileType.js               file type detection by content
+    uploadService.js          Cloudinary
+  test/            unit and integration tests
+frontend/
+  src/
+    pages/         landing, login, dashboard
+    components/    UI, report views, graphics
+    services/      API clients (upload and job polling)
+    context/       auth state
+    hooks/         credits, history
+  DESIGN.md        design system guide
+```
+
+## API
+
+All routes are under `/api`. Authenticated routes expect the session JWT in the
+`x-auth-token` header.
+
+| Method | Path | Auth | Description |
+|---|---|---|---|
+| `POST` | `/auth/google`, `/auth/phone` | no | Exchange a Firebase ID token for a session JWT |
+| `POST` | `/auth/verify-token` | no | Check a session JWT |
+| `POST` | `/resume/analyze-upload` | yes | Submit a resume. Returns `202` and a job id |
+| `GET` | `/resume/jobs/:id` | yes | Job stage, and the report once finished |
+| `GET` | `/resume/history` | yes | Past analyses, newest first |
+| `GET` | `/plans` | no | Available plans |
+| `GET` | `/plans/user` | yes | The caller's plans and remaining credits |
+| `POST` | `/plans/:planId/purchase` | yes | Add a plan to the account |
+| `GET` | `/jobs` | yes | Open roles from public job boards |
+| `POST` | `/jobs/match` | yes | Rank roles against a resume |
+| `GET` `PUT` `DELETE` | `/profile` | yes | Read, update or delete the account |
+| `POST` | `/support` | no | Send a support message |
+
+Submitting a resume:
+
+```bash
+curl -X POST http://localhost:5000/api/resume/analyze-upload \
+  -H "x-auth-token: $TOKEN" \
+  -H "Idempotency-Key: $(uuidgen)" \
+  -F "resume=@resume.pdf"
+# 202 {"success":true,"jobId":"...","status":"queued","stage":"queued"}
+
+curl http://localhost:5000/api/resume/jobs/$JOB_ID -H "x-auth-token: $TOKEN"
+# 200 {"status":"succeeded","data":{"analysis":{"structured":{ ... }}}}
+```
+
+## Running locally
 
 ### Prerequisites
-- [Node.js](https://nodejs.org/) (v18+)
-- [npm](https://www.npmjs.com/) or [yarn](https://yarnpkg.com/)
-- [MongoDB Atlas](https://www.mongodb.com/cloud/atlas) account or local MongoDB
-- [Firebase](https://console.firebase.google.com/) project (for authentication)
-- [Cloudinary](https://cloudinary.com/) account (for file storage)
-- [OCR Space](https://ocr.space/) API key (for text extraction)
-- [OpenRouter](https://openrouter.ai/) API key (for AI analysis)
-- [Docker](https://www.docker.com/) and [Docker Compose](https://docs.docker.com/compose/) (optional)
 
-### Installation
+- Node.js 22.3 or newer
+- A MongoDB database (Atlas, or `docker run -d -p 27017:27017 mongo:7`)
+- A [Firebase](https://console.firebase.google.com/) project with Google sign-in enabled
+- Accounts for [Cloudinary](https://cloudinary.com/), [OpenRouter](https://openrouter.ai/) and [OCR.space](https://ocr.space/OCRAPI)
 
-#### Manual Setup
+### Setup
 
-1. Clone the repository
 ```bash
 git clone https://github.com/Rohan-Singhh/ResumeZen.git
 cd ResumeZen
+
+cp backend/.env.example backend/.env      # then fill in the values
+cp frontend/.env.example frontend/.env
+
+# terminal 1: API on http://localhost:5000
+cd backend && npm install && npm run dev
+
+# terminal 2: app on http://localhost:5173
+cd frontend && npm install && npm run dev
 ```
 
-2. Set up environment variables
-   - Copy `.env.example` to `.env` in the root directory
-   - Copy `.env.example` to `.env` in both `frontend` and `backend` directories
-   - Update the values with your credentials
+The Vite dev server proxies `/api` to `http://localhost:5000`.
 
-   Backend `.env`:
-   ```
-   PORT=5000
-   MONGODB_URI=mongodb+srv://username:password@cluster.mongodb.net/?retryWrites=true&w=majority&appName=YourAppName
-   NODE_ENV=development
-   JWT_SECRET=your_secure_jwt_secret
-   JWT_EXPIRE=30d
-   
-   # Cloudinary credentials
-   CLOUDINARY_CLOUD_NAME=your_cloud_name
-   CLOUDINARY_API_KEY=your_api_key
-   CLOUDINARY_API_SECRET=your_api_secret
-   
-   # OCR Space API
-   OCR_SPACE_API_KEY=your_ocr_space_api_key
-   
-   # OpenRouter API (for AI analysis)
-   OPENROUTER_API_KEY=your_openrouter_api_key
-   
-   # API base URL (for internal service communication)
-   API_BASE_URL=http://localhost:5000
-   
-   # Firebase Admin SDK
-   FIREBASE_ADMIN_SDK_PATH=./path-to-your-firebase-adminsdk-service-account.json
-   ```
+### Configuration
 
-   Frontend `.env`:
-   ```
-   VITE_REACT_APP_FIREBASE_API_KEY="your-api-key"
-   VITE_REACT_APP_FIREBASE_AUTH_DOMAIN="your-project.firebaseapp.com"
-   VITE_REACT_APP_FIREBASE_PROJECT_ID="your-project-id"
-   VITE_REACT_APP_FIREBASE_STORAGE_BUCKET="your-project.appspot.com"
-   VITE_REACT_APP_FIREBASE_MESSAGING_SENDER_ID="your-sender-id"
-   VITE_REACT_APP_FIREBASE_APP_ID="your-app-id"
-   VITE_REACT_APP_FIREBASE_MEASUREMENT_ID="your-measurement-id"
-   VITE_API_URL="http://localhost:5000"
-   VITE_REACT_APP_RECAPTCHA_KEY="your-recaptcha-site-key"
-   VITE_CLOUDINARY_CLOUD_NAME="your-cloudinary-cloud-name"
-   ```
+Backend, in `backend/.env`:
 
-3. Install dependencies
+| Variable | Required | Purpose |
+|---|---|---|
+| `MONGODB_URI` | yes | MongoDB connection string |
+| `JWT_SECRET` | yes | Signs session tokens |
+| `FIREBASE_ADMIN_CREDENTIAL` or `FIREBASE_ADMIN_SDK_PATH` | yes | Service account, as a JSON string or a file path |
+| `CLOUDINARY_CLOUD_NAME`, `CLOUDINARY_API_KEY`, `CLOUDINARY_API_SECRET` | yes | Resume file storage |
+| `OPENROUTER_API_KEY` | yes | Model access |
+| `OCR_SPACE_API_KEY` | yes | OCR for scans and images |
+| `ALLOWED_ORIGINS` | no | Comma-separated CORS origins |
+| `OPENROUTER_MODEL`, `OPENROUTER_FALLBACK_MODELS` | no | Override the model chain without a deploy |
+| `AI_PER_CALL_TIMEOUT_MS`, `AI_TOTAL_BUDGET_MS` | no | Model deadlines (default 45 s and 120 s) |
+| `ANALYSIS_CONCURRENCY`, `ANALYSIS_MAX_QUEUED` | no | Worker limits (default 2 and 20) |
+| `ADMIN_SEED_SECRET` | no | Enables `POST /api/plans/seed` |
+
+Model ids on OpenRouter are retired from time to time. If analyses start
+failing with `No endpoints found`, pick current ids from
+`https://openrouter.ai/api/v1/models` and set `OPENROUTER_MODEL`.
+
+Frontend, in `frontend/.env`: the Firebase web config
+(`VITE_REACT_APP_FIREBASE_*`) and `VITE_API_URL`. See
+[`frontend/.env.example`](frontend/.env.example).
+
+### Setting up the external services
+
+<details>
+<summary>Firebase</summary>
+
+1. Create a project and enable **Authentication → Google**.
+2. Copy the web config from **Project settings → Your apps** into `frontend/.env`.
+3. Under **Project settings → Service accounts**, generate a private key. Either
+   save the file in `backend/` and set `FIREBASE_ADMIN_SDK_PATH`, or paste the
+   JSON into `FIREBASE_ADMIN_CREDENTIAL`.
+
+</details>
+
+<details>
+<summary>Cloudinary, OpenRouter, OCR.space</summary>
+
+- **Cloudinary:** copy the cloud name, API key and API secret from the dashboard.
+- **OpenRouter:** create an API key. Free models are rate limited and slow; a
+  small paid model as the first entry in the chain makes analyses much faster.
+- **OCR.space:** request a free API key. It is only used for scans and images.
+
+</details>
+
+## Testing
+
 ```bash
-# Backend dependencies
 cd backend
-npm install
+npm test                                    # unit tests
 
-# Frontend dependencies
-cd ../frontend
-npm install
+docker run -d -p 27017:27017 mongo:7        # integration tests need MongoDB
+MONGODB_TEST_URI=mongodb://127.0.0.1:27017 npm test
 ```
 
-4. Start development servers
-```bash
-# Start backend server
-cd backend
-npm run dev
+The integration tests run the job pipeline against a real MongoDB, because the
+guarantees they check are concurrency and crash-safety properties of
+conditional updates that a mocked database cannot show:
 
-# Start frontend server (in a new terminal)
-cd frontend
-npm run dev
-```
+- parallel uploads cannot share the last credit;
+- the same idempotency key resolves to one job and one charge;
+- every failure path refunds the credit and removes the stored file;
+- a job whose process died is recovered and refunded exactly once;
+- shutdown fails and refunds work that cannot finish in time;
+- the upload and polling contract over HTTP, with a real PDF.
 
-#### Using Docker (Recommended for Consistent Environments)
+Cloudinary and OpenRouter are replaced with local stand-ins in tests. CI runs
+the full suite on every pull request.
 
-1. Clone the repository
-```bash
-git clone https://github.com/Rohan-Singhh/ResumeZen.git
-cd ResumeZen
-```
+## Deployment
 
-2. Set up environment variables
-   - Copy `.env.example` to `.env` in the root directory
-   - Update the MongoDB connection string and other service credentials
+| Part | Host | Notes |
+|---|---|---|
+| Frontend | Vercel | Root directory `frontend`. Set the `VITE_*` variables. |
+| Backend | Render | Root directory `backend`, start command `npm start`. Node version comes from `engines` in `package.json`. |
+| Database | MongoDB Atlas | Indexes are created on startup. |
 
-3. Start containers
-```bash
-docker-compose up
-```
+When a change touches the upload contract, deploy the frontend first: the
+client accepts both the job response and the older synchronous one.
 
-Access:
-- Frontend: http://localhost:5173
-- Backend API: http://localhost:5000
+## Known limitations
 
----
+- **Single instance.** The worker runs inside the API process and holds
+  uploads in memory. Running more than one instance needs a shared queue and
+  object storage for the upload.
+- **Resume files are stored at public, unguessable URLs.** Private delivery
+  needs signed URLs wherever the dashboard opens a PDF.
+- **Plan purchase is simulated.** `POST /api/plans/:planId/purchase` grants the
+  plan without taking payment; no payment gateway is integrated.
+- **Scores depend on the model.** Server-side scoring makes the arithmetic
+  deterministic, but different models can still grade the same resume
+  differently. Each report records which model produced it.
+- **`docker-compose.example.yml` is a starting point.** It does not pass the
+  backend its required environment variables.
 
-## 🔐 External Services Setup
-
-### Firebase Setup
-
-1. Create a [Firebase project](https://console.firebase.google.com/)
-2. Enable Authentication (Email/Password, Google)
-3. Get your Firebase configuration from Project Settings > Your Apps > SDK setup
-4. Set up Firebase Admin SDK:
-   - Go to Project Settings > Service Accounts
-   - Generate a new private key
-   - Save the JSON file in the backend directory
-   - Add the file path to your backend `.env` as FIREBASE_ADMIN_SDK_PATH
-
-### Cloudinary Setup
-
-1. Create a [Cloudinary account](https://cloudinary.com/users/register/free)
-2. From your dashboard, get your:
-   - Cloud Name
-   - API Key
-   - API Secret
-3. Add these values to your backend `.env` file
-4. Add your Cloud Name to your frontend `.env` file as VITE_CLOUDINARY_CLOUD_NAME
-
-### OCR Space Setup
-
-1. Sign up for an [OCR Space API key](https://ocr.space/OCRAPI)
-2. Add your API key to the backend `.env` file as OCR_SPACE_API_KEY
-
-### OpenRouter Setup
-
-1. Create an [OpenRouter account](https://openrouter.ai/)
-2. Generate an API key
-3. Add your API key to the backend `.env` file as OPENROUTER_API_KEY
-
----
-
-## 🧑‍💻 Development Information
-
-### Code Organization
-
-- **Frontend**
-  - `src/components`: Reusable UI components
-  - `src/pages`: Page components and views
-  - `src/pages/Dashboard`: Dashboard components and layout
-  - `src/services`: API service integrations
-  - `src/context`: Context providers for state management
-  - `src/utils`: Utility functions including PDF handling
-  - `src/assets`: Static assets and images
-
-- **Backend**
-  - `services`: Core business logic and external API integrations
-    - `aiAnalysisService.js`: OpenRouter AI integration for resume analysis
-    - `ocrService.js`: OCR Space integration for text extraction
-    - `uploadService.js`: Cloudinary integration for file storage
-    - `resumeParserService.js`: Resume data extraction and formatting
-  - `routes`: API endpoint definitions
-  - `models`: MongoDB schemas and data models
-  - `middleware`: Express middleware (auth, error handling, etc.)
-  - `config`: Application configuration and setup
-
-### Features in Detail
-
-#### Resume Analysis
-- Upload PDF resume
-- Extract text with OCR
-- Process resume content with AI
-- Generate ATS score and improvement suggestions
-- Store analysis results
-
-#### User Authentication
-- Google login integration
-- Email/password authentication
-- JWT token-based session management
-- User profile management
-
-#### Subscription Management
-- Multiple plan options (one-time and subscription)
-- Credits system for resume checks
-- Premium features for higher-tier plans
-
----
-
-## 🧪 Testing
-
-```bash
-# Run frontend tests
-cd frontend
-npm test
-
-# Run backend tests
-cd backend
-npm test
-```
-
----
-
-## 🚀 Deployment
-
-### Frontend Deployment
-- [Vercel](https://vercel.com/docs)
-- [Netlify](https://docs.netlify.com/)
-- [Firebase Hosting](https://firebase.google.com/docs/hosting)
-
-### Backend Deployment
-- [Render](https://render.com/docs)
-- [Railway](https://docs.railway.app/)
-- [DigitalOcean App Platform](https://www.digitalocean.com/products/app-platform/)
-
----
-
-## 🔧 Environment Variables Guide
-
-### Critical Environment Variables
-
-#### Backend Variables
-- `MONGODB_URI`: MongoDB connection string
-- `JWT_SECRET`: Secret for JWT token generation
-- `CLOUDINARY_CLOUD_NAME`, `CLOUDINARY_API_KEY`, `CLOUDINARY_API_SECRET`: Cloudinary credentials
-- `OCR_SPACE_API_KEY`: OCR Space API key
-- `OPENROUTER_API_KEY`: OpenRouter API key
-- `FIREBASE_ADMIN_SDK_PATH`: Path to Firebase Admin SDK service account JSON file
-
-#### Frontend Variables
-- Firebase configuration (API key, auth domain, project ID, etc.)
-- `VITE_API_URL`: URL to your backend API
-- `VITE_CLOUDINARY_CLOUD_NAME`: Cloudinary cloud name for direct uploads
-- `VITE_REACT_APP_RECAPTCHA_KEY`: reCAPTCHA site key for authentication
-
----
-
-## 📄 License
+## License
 
 Copyright © 2025 ResumeZen. All rights reserved.
 
----
+## Contact
 
-## 👥 Contact
-
-For questions or feedback, please reach out to the development team.
+Questions and bug reports are welcome through
+[GitHub issues](https://github.com/Rohan-Singhh/ResumeZen/issues).

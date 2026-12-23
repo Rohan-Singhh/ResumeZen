@@ -21,7 +21,7 @@ axios.interceptors.response.use(
   (error) => {
     const config = error.config;
 
-    if (error.response?.status === 429 && config) {
+    if (error.response?.status === 429 && config && !config.skipRateLimitRetry) {
       config.__rateLimitRetries = (config.__rateLimitRetries || 0) + 1;
 
       if (config.__rateLimitRetries > MAX_RATE_LIMIT_RETRIES) {

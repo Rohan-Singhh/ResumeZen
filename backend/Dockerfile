@@ -1,5 +1,5 @@
-# Use Node 18 base image
-FROM node:18
+# Node 22: required by the PDF text parser (see package.json engines)
+FROM node:22
 
 # Create app directory
 WORKDIR /app

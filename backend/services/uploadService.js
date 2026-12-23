@@ -323,7 +323,31 @@ const uploadPdfFromBuffer = (buffer, originalName) => {
   });
 };
 
+/**
+ * Remove an uploaded file by its public id. Used to clean up after an analysis
+ * that failed, so storage does not accumulate files no record points to.
+ * Never throws: cleanup must not turn a handled failure into an unhandled one.
+ *
+ * @param {string} publicId - Cloudinary public id
+ * @param {string} resourceType - Cloudinary resource type of the upload
+ * @returns {Promise<boolean>} True if the file was deleted
+ */
+const deleteUploadedFile = async (publicId, resourceType = 'image') => {
+  if (!publicId) return false;
+  try {
+    const result = await cloudinary.uploader.destroy(publicId, {
+      invalidate: true,
+      resource_type: resourceType
+    });
+    return result.result === 'ok';
+  } catch (error) {
+    console.error(`Failed to delete ${publicId} from Cloudinary:`, error.message);
+    return false;
+  }
+};
+
 module.exports = {
+  deleteUploadedFile,
   uploadPdf,
   uploadPdfFromBuffer,
   uploadImage,

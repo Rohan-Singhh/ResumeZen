@@ -11,6 +11,9 @@ const mongoose = require('mongoose');
  *    and the user profile sent to POST /api/jobs/match.
  *  - Audit: overallScore, hiringRiskLevel, recruiterScreening, atsOptimization,
  *    technicalDepth, impactAndOwnership, strengths. Drives the detail report.
+ *    overallScore, hiringRiskLevel and the verdict are computed on the server
+ *    from the dimension scores (services/analysisSchema.js), never taken from
+ *    the model.
  *
  * The legacy `analysis` subdocument is no longer written but is kept in the
  * schema so records created before the migration still deserialize.
@@ -29,6 +32,12 @@ const ResumeAnalysisSchema = new mongoose.Schema({
   resumeUrl: {
     type: String,
     required: true,
+  },
+  // The job that produced this report. Unique, so a job can never write two
+  // reports; absent on records created before analysis moved to jobs.
+  jobId: {
+    type: mongoose.Schema.Types.ObjectId,
+    ref: 'AnalysisJob',
   },
 
   // ─── Extraction ──────────────────────────────────────────
@@ -106,6 +115,20 @@ const ResumeAnalysisSchema = new mongoose.Schema({
     recommendedMetricInjections: { type: [String], default: [] }
   },
 
+  // Dimensions graded by the model that have no section of their own. Null on
+  // records created before server-side scoring, or when a model omits one.
+  rubric: {
+    keywordAlignment: { type: Number, default: null, min: 0, max: 100 },
+    clarity: { type: Number, default: null, min: 0, max: 100 },
+    riskSignals: { type: Number, default: null, min: 0, max: 100 }
+  },
+
+  // Which model in the fallback chain produced this report
+  aiModel: { type: String, default: null },
+
+  // 'pdf-text' when read from the PDF's own text layer, 'ocr' otherwise
+  textSource: { type: String, enum: ['pdf-text', 'ocr', null], default: null },
+
   // ─── Legacy (read-only; written by pre-migration records) ─
   analysis: {
     type: {
@@ -128,5 +151,6 @@ const ResumeAnalysisSchema = new mongoose.Schema({
 
 // History is always read as "this user's analyses, newest first"
 ResumeAnalysisSchema.index({ userId: 1, createdAt: -1 });
+ResumeAnalysisSchema.index({ jobId: 1 }, { unique: true, sparse: true });
 
 module.exports = mongoose.model('ResumeAnalysis', ResumeAnalysisSchema);

@@ -18,6 +18,12 @@ const app = express();
 // Get port from environment or use default
 const PORT = process.env.PORT || 5000;
 
+const analysisJobs = require('./services/analysisJobService');
+
+/** How long in-flight analyses get to finish on shutdown, in ms. */
+const SHUTDOWN_GRACE_MS = 20000;
+let server = null;
+
 /**
  * Check critical environment variables
  */
@@ -62,14 +68,17 @@ const startServer = async () => {
     // Configure error handling (must be last)
     config.errorHandlers(app);
 
+    // Recover analysis jobs abandoned by a previous process, then keep watch
+    analysisJobs.start();
+
     // Start the server
-    const server = app.listen(PORT, () => {
+    server = app.listen(PORT, () => {
       console.log(`✅ Server is running on port ${PORT}`);
       console.log(`✅ API available at http://localhost:${PORT}/`);
       console.log(`✅ Environment: ${process.env.NODE_ENV || 'development'}`);
     });
 
-    // Set timeout to 2 minutes for AI analysis operations
+    // Job matching still answers inside one request and can take a while
     server.timeout = 120000; // 120 seconds
   } catch (error) {
     console.error('❌ Failed to start server:', error);
@@ -77,13 +86,30 @@ const startServer = async () => {
   }
 };
 
-// Set up graceful shutdown
-process.on('SIGTERM', () => {
-  console.log('SIGTERM signal received: closing HTTP server');
-  config.database.disconnect()
-    .then(() => process.exit(0))
-    .catch(() => process.exit(1));
-});
+/**
+ * Graceful shutdown. The platform sends SIGTERM on every deploy and allows
+ * about 30 seconds: stop accepting requests, give running analyses most of
+ * that to finish, then fail and refund whatever is left before exiting.
+ */
+let shuttingDown = false;
+const shutdown = async (signal) => {
+  if (shuttingDown) return;
+  shuttingDown = true;
+  console.log(`${signal} received: shutting down`);
+
+  try {
+    if (server) server.close();
+    await analysisJobs.shutdown(SHUTDOWN_GRACE_MS);
+    await config.database.disconnect();
+    process.exit(0);
+  } catch (error) {
+    console.error('Error during shutdown:', error);
+    process.exit(1);
+  }
+};
+
+process.on('SIGTERM', () => shutdown('SIGTERM'));
+process.on('SIGINT', () => shutdown('SIGINT'));
 
 // Launch the application
 startServer();
