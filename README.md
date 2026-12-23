@@ -1,37 +1,100 @@
-<div align="center">
+<h1 align="center">ResumeZen</h1>
+<p align="center">An AI resume review that reads your resume the way a recruiter will</p>
 
-# ResumeZen
+<p align="center">
+  <a href="https://resume-zen.vercel.app">
+    <img src="https://img.shields.io/badge/Open_the_live_app-%E2%86%92-1f2328?style=for-the-badge" alt="Open the live app" />
+  </a>
+</p>
 
-**Read your resume the way a recruiter will.**
+<p align="center">
+  <a href="https://github.com/Rohan-Singhh/ResumeZen/actions/workflows/backend-tests.yml"><img src="https://github.com/Rohan-Singhh/ResumeZen/actions/workflows/backend-tests.yml/badge.svg" alt="Backend tests" /></a>
+  <a href="https://sonarcloud.io/dashboard?id=Rohan-Singhh_ResumeZen"><img src="https://sonarcloud.io/api/project_badges/measure?project=Rohan-Singhh_ResumeZen&metric=alert_status" alt="Quality gate" /></a>
+  <img src="https://img.shields.io/badge/node-%E2%89%A5%2022.3-3c873a" alt="Node 22.3 or newer" />
+</p>
 
-Upload a resume and get a scored report: what a recruiter would flag, which
-claims have no numbers behind them, and the keywords an applicant tracking
-system expects but never finds.
+<p align="center">
+  <img src="./docs/images/landing.jpg" alt="ResumeZen: an annotated sample resume next to its score breakdown" width="900" />
+</p>
 
-[Live app](https://resume-zen.vercel.app) · [How an analysis works](#how-an-analysis-works) · [Architecture](#architecture) · [Run it locally](#running-locally)
+<p align="center">
+  <a href="#how-an-analysis-works">How an analysis works</a> · <a href="#architecture">Architecture</a> · <a href="#design-decisions">Design decisions</a>
+</p>
 
-[![Backend tests](https://github.com/Rohan-Singhh/ResumeZen/actions/workflows/backend-tests.yml/badge.svg)](https://github.com/Rohan-Singhh/ResumeZen/actions/workflows/backend-tests.yml)
-![Node](https://img.shields.io/badge/node-%E2%89%A5%2022.3-3c873a)
-![Last commit](https://img.shields.io/github/last-commit/Rohan-Singhh/ResumeZen)
+<p align="center">
+  <a href="#api">API</a> · <a href="#running-locally">Run locally</a> · <a href="#testing">Testing</a> · <a href="#known-limitations">Known limitations</a>
+</p>
 
-<img src="docs/images/landing.jpg" alt="ResumeZen landing page: an annotated sample resume next to its score breakdown" width="100%" />
+## Features
 
-</div>
+<table>
+<tr>
+<td width="40%" valign="middle">
+<h3>What a recruiter would flag</h3>
+A screening verdict, a hiring-risk level, and the exact lines that would make someone stop reading.
+</td>
+<td width="60%">
+<img src="./docs/images/feature-recruiter-flags.png" alt="Recruiter screen: likely to pass, with two flagged lines" width="100%" />
+</td>
+</tr>
+<tr>
+<td width="40%" valign="middle">
+<h3>Claims without numbers</h3>
+Every line that asserts impact but never proves it, with a rewrite that shows where the figures go.
+</td>
+<td width="60%">
+<img src="./docs/images/feature-claims-without-numbers.png" alt="A vague bullet next to its suggested rewrite with placeholders for the numbers" width="100%" />
+</td>
+</tr>
+<tr>
+<td width="40%" valign="middle">
+<h3>Missing keywords</h3>
+Terms the roles you want ask for and your resume never mentions.
+</td>
+<td width="60%">
+<img src="./docs/images/feature-missing-keywords.png" alt="Missing keywords: Kubernetes, CI/CD, System design, Observability" width="100%" />
+</td>
+</tr>
+<tr>
+<td width="40%" valign="middle">
+<h3>A score you can move</h3>
+Six graded dimensions and one overall score, computed on the server with a <a href="#how-the-score-is-computed">fixed formula</a>. Fix something, upload again, and see which part moved.
+</td>
+<td width="60%">
+<img src="./docs/images/feature-score-breakdown.png" alt="Overall score of 82 with ATS match, technical depth and impact bars" width="100%" />
+</td>
+</tr>
+<tr>
+<td width="40%" valign="middle">
+<h3>Roles that fit</h3>
+Live listings from public job boards, ranked against the skills and experience found in your resume.
+</td>
+<td width="60%">
+<img src="./docs/images/feature-matched-roles.png" alt="A matched role with a fit score, the reason it fits and a skill to build" width="100%" />
+</td>
+</tr>
+</table>
 
-## What it does
+- **Reads the file like an ATS** — the PDF's own text layer first, OCR only for scans and images
+- **Retries are free** — an idempotency key means one upload is charged once
+- **Failures are refunded** — automatically and exactly once, even after a crash or a deploy
+- **Keeps a history** — every report is saved, so you can compare one draft with the next
+- **Tested against a real database** — 50 backend tests, including credit races and crash recovery
 
-- **Scores a resume on six dimensions** (impact, keyword alignment, technical
-  depth, ATS parseability, clarity, risk signals) and combines them into one
-  overall score with a fixed, documented formula.
-- **Explains the score.** Each report lists the lines a recruiter would stop
-  at, weak verbs, claims with no metric, and a suggested rewrite for each.
-- **Reads the file the way an ATS does**, from the PDF's own text layer. Scans
-  and images fall back to OCR.
-- **Matches open roles** from public job boards against the skills and
-  experience found in the resume.
-- **Keeps a history**, so a second upload shows which part of the score moved.
-- **Runs on credits.** One analysis costs one credit, and a failed analysis is
-  refunded automatically.
+## Why ResumeZen?
+
+Most resume checkers hand back a number and a list of generic tips. A number
+without reasons can't be acted on, and a tip like "use action verbs" doesn't
+say which line is the problem.
+
+ResumeZen marks the page the way a recruiter would: this line claims impact
+with no figure, this one says what you were assigned and not what you did,
+these keywords are missing for the role you are aiming at. Then it scores the
+result, so the next upload shows which part moved.
+
+The score is not a single opinion from a model. The model grades six
+dimensions, the reply is validated, and the overall number is computed on the
+server with fixed weights, so the same grades always give the same score.
 
 ## How an analysis works
 
