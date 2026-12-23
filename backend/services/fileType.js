@@ -28,7 +28,7 @@ const sniffFileType = (buffer) => {
 
   const pdf = SIGNATURES[0];
   const head = buffer.subarray(0, PDF_HEADER_WINDOW);
-  if (head.indexOf(Buffer.from(pdf.bytes)) !== -1) return { mime: pdf.mime, ext: pdf.ext };
+  if (head.includes(Buffer.from(pdf.bytes))) return { mime: pdf.mime, ext: pdf.ext };
 
   return null;
 };

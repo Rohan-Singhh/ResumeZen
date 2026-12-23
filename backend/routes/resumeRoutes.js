@@ -10,7 +10,7 @@
  * request only validates the file, reserves a credit and creates the job.
  */
 
-const crypto = require('crypto');
+const crypto = require('node:crypto');
 const express = require('express');
 const mongoose = require('mongoose');
 const fileUpload = require('express-fileupload');

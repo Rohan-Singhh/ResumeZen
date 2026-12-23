@@ -10,9 +10,12 @@ const MAX_POLL_FAILURES = 5;
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 /** A unique key per upload attempt, so a retried request is charged once. */
-export const newIdempotencyKey = () =>
-  globalThis.crypto?.randomUUID?.() ||
-  `${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}${Math.random().toString(36).slice(2)}`;
+export const newIdempotencyKey = () => {
+  if (globalThis.crypto?.randomUUID) return globalThis.crypto.randomUUID();
+  // randomUUID needs a secure context; getRandomValues does not.
+  const bytes = globalThis.crypto.getRandomValues(new Uint8Array(16));
+  return Array.from(bytes, (byte) => byte.toString(16).padStart(2, '0')).join('');
+};
 
 /** Shape a failed job like a failed HTTP response, so callers handle one kind of error. */
 const jobError = (job) => {
@@ -47,6 +50,36 @@ const submitUpload = async (file, idempotencyKey) => {
   }
 };
 
+const STILL_RUNNING = {
+  code: 'STILL_RUNNING',
+  httpStatus: 504,
+  message: 'This is taking longer than usual. Your report will appear on the overview when it is ready.'
+};
+
+/** Whether a job has reached a state the caller can act on. Throws if it failed. */
+const isFinished = (job) => {
+  if (job.status === 'failed') throw jobError(job);
+  if (job.status === 'succeeded' && job.data?.analysis?.structured) return true;
+  if (!job.jobId) throw jobError({ message: 'The server did not accept the upload.', httpStatus: 500 });
+  return false;
+};
+
+/**
+ * Fetch a job's current state. A blip while polling is not a failed analysis
+ * (the job is still running), so server and network errors return null and
+ * are counted by the caller; a 4xx means the job is gone and is thrown.
+ */
+const fetchJob = async (jobId) => {
+  try {
+    const { data } = await axios.get(`/api/resume/jobs/${jobId}`, { timeout: 15000 });
+    return data;
+  } catch (error) {
+    const status = error.response?.status;
+    if (status && status < 500) throw error;
+    return null;
+  }
+};
+
 /**
  * Upload a resume and wait for its analysis.
  *
@@ -70,33 +103,20 @@ export const analyzeUploadResume = async (file, options = {}) => {
   const deadline = Date.now() + POLL_TIMEOUT_MS;
 
   for (;;) {
-    if (job.stage && job.stage !== lastStage) {
+    if (job.stage !== lastStage) {
       lastStage = job.stage;
       onStage?.(job.stage);
     }
-    if (job.status === 'succeeded' && job.data?.analysis?.structured) return job;
-    if (job.status === 'failed') throw jobError(job);
-    if (!job.jobId) throw jobError({ message: 'The server did not accept the upload.', httpStatus: 500 });
-
-    if (Date.now() > deadline) {
-      throw jobError({
-        code: 'STILL_RUNNING',
-        httpStatus: 504,
-        message: 'This is taking longer than usual. Your report will appear on the overview when it is ready.'
-      });
-    }
+    if (isFinished(job)) return job;
+    if (Date.now() > deadline) throw jobError(STILL_RUNNING);
 
     await sleep(POLL_INTERVAL_MS);
-    try {
-      ({ data: job } = await axios.get(`/api/resume/jobs/${job.jobId}`, { timeout: 15000 }));
-      failures = 0;
-    } catch (error) {
-      // A blip while polling is not a failed analysis; the job is still running.
-      const status = error.response?.status;
-      if (status && status < 500) throw error;
-      failures += 1;
-      if (failures >= MAX_POLL_FAILURES) throw error;
+    const next = await fetchJob(job.jobId);
+    failures = next ? 0 : failures + 1;
+    if (failures >= MAX_POLL_FAILURES) {
+      throw new Error('Lost connection while waiting for the analysis.');
     }
+    if (next) job = next;
   }
 };
 

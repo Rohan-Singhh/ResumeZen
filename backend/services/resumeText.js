@@ -26,9 +26,14 @@ const MAX_RESUME_CHARS = 15000;
  * @returns {{ text: string, truncated: boolean }}
  */
 const capResumeText = (text, maxChars = MAX_RESUME_CHARS) => {
+  // Trailing whitespace is stripped line by line rather than with a regex:
+  // this runs on untrusted text, and `[ \t]+\n` backtracks quadratically on a
+  // long run of spaces.
   const cleaned = String(text || '')
     .replace(/\r\n?/g, '\n')
-    .replace(/[ \t]+\n/g, '\n')
+    .split('\n')
+    .map((line) => line.trimEnd())
+    .join('\n')
     .replace(/\n{3,}/g, '\n\n')
     .trim();
 
@@ -43,17 +48,51 @@ const capResumeText = (text, maxChars = MAX_RESUME_CHARS) => {
   return { text: kept.trimEnd(), truncated: true };
 };
 
-/** Headings and vocabulary that mark the standard parts of a resume. */
-const SECTION_SIGNALS = {
-  experience: /\b(work\s+experience|professional\s+experience|experience|employment|work\s+history|internships?)\b/i,
-  education: /\b(education|academics?|university|college|b\.?\s?tech|b\.?\s?e\b|bachelor|master|m\.?\s?tech|degree|cgpa|gpa)\b/i,
-  skills: /\b(skills|technologies|tech\s+stack|tools|competencies)\b/i,
-  projects: /\b(projects?|portfolio|open\s+source)\b/i,
-  summary: /\b(summary|objective|profile|about\s+me)\b/i,
-  credentials: /\b(certifications?|achievements?|awards?|publications?)\b/i
+/**
+ * Headings and vocabulary that mark the standard parts of a resume. Matched as
+ * whole words against lower-cased text with punctuation removed, so "B.Tech"
+ * and "btech" are the same term.
+ */
+const SECTION_TERMS = {
+  experience: ['work experience', 'professional experience', 'experience', 'employment', 'work history', 'internship', 'internships'],
+  education: ['education', 'academics', 'university', 'college', 'btech', 'b tech', 'mtech', 'm tech', 'bachelor', 'master', 'degree', 'cgpa', 'gpa'],
+  skills: ['skills', 'technologies', 'tech stack', 'tools', 'competencies'],
+  projects: ['project', 'projects', 'portfolio', 'open source'],
+  summary: ['summary', 'objective', 'profile', 'about me'],
+  credentials: ['certification', 'certifications', 'achievement', 'achievements', 'award', 'awards', 'publications']
 };
 
-const CONTACT_SIGNAL = /[\w.+-]+@[\w-]+\.[\w.-]+|linkedin\.com\/|github\.com\/|(?:\+?\d[\s-]?){10,13}/i;
+/** Lower-case, drop dots, turn every other non-alphanumeric run into one space. */
+const toSearchable = (text) => {
+  const words = String(text || '')
+    .toLowerCase()
+    .replaceAll('.', '')
+    .split(/[^a-z0-9]+/)
+    .filter(Boolean);
+  return ` ${words.join(' ')} `;
+};
+
+const DIGITS_IN_A_PHONE_NUMBER = 10;
+
+/** An email address, a profile link, or a phone number somewhere in the text. */
+const hasContactDetails = (text) => {
+  const lower = text.toLowerCase();
+  if (lower.includes('linkedin.com/') || lower.includes('github.com/')) return true;
+
+  const tokens = lower.split(/\s+/);
+  const hasEmail = tokens.some((token) => {
+    const at = token.indexOf('@');
+    return at > 0 && token.indexOf('.', at + 2) !== -1;
+  });
+  if (hasEmail) return true;
+
+  // A phone number is written with spaces, dashes and brackets in any order;
+  // look for a line that still has enough digits once those are gone.
+  return text.split('\n').some((line) => {
+    const digits = line.replace(/\D/g, '').length;
+    return digits >= DIGITS_IN_A_PHONE_NUMBER && digits <= DIGITS_IN_A_PHONE_NUMBER + 3;
+  });
+};
 
 const MIN_RESUME_WORDS = 40;
 
@@ -72,15 +111,16 @@ const MIN_RESUME_WORDS = 40;
 const looksLikeResume = (text) => {
   const body = String(text || '');
   const words = body.split(/\s+/).filter(Boolean).length;
-  const sections = Object.entries(SECTION_SIGNALS)
-    .filter(([, pattern]) => pattern.test(body))
+  const searchable = toSearchable(body);
+  const sections = Object.entries(SECTION_TERMS)
+    .filter(([, terms]) => terms.some((term) => searchable.includes(` ${term} `)))
     .map(([name]) => name);
 
   if (words < MIN_RESUME_WORDS) {
     return { ok: false, reason: 'too little text', sections };
   }
 
-  const hasContact = CONTACT_SIGNAL.test(body);
+  const hasContact = hasContactDetails(body);
   const ok = sections.length >= 3 || (sections.length === 2 && hasContact);
   return {
     ok,

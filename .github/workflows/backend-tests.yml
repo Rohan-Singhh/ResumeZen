@@ -29,7 +29,9 @@ jobs:
           node-version: 22
           cache: npm
           cache-dependency-path: backend/package-lock.json
-      - run: npm ci
+      # No dependency needs an install script; skipping them removes a
+      # supply-chain path in CI.
+      - run: npm ci --ignore-scripts
       - run: npm test
         env:
           MONGODB_TEST_URI: mongodb://127.0.0.1:27017

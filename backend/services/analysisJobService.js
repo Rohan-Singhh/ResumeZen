@@ -28,13 +28,14 @@
 const AnalysisJob = require('../models/AnalysisJob');
 const ResumeAnalysis = require('../models/ResumeAnalysis');
 const credits = require('./creditService');
+const { toObjectId } = credits;
 const { uploadPdfFromBuffer, deleteUploadedFile } = require('./uploadService');
 const { extractResumeText } = require('./textExtractionService');
 const { analyzeResume } = require('./aiAnalysisService');
 const { capResumeText, looksLikeResume } = require('./resumeText');
 
 const positiveInt = (value, fallback) => {
-  const n = parseInt(value, 10);
+  const n = Number.parseInt(value, 10);
   return Number.isFinite(n) && n > 0 ? n : fallback;
 };
 
@@ -86,7 +87,7 @@ const FAILURES = {
   internal: () => new JobFailure('INTERNAL', 'Something went wrong while analyzing your resume. No credit was used.', 500)
 };
 
-const isDuplicateKey = (error) => error && error.code === 11000;
+const isDuplicateKey = (error) => error?.code === 11000;
 
 /**
  * @param {Object} overrides - Dependencies and tunables, replaceable in tests
@@ -99,7 +100,7 @@ const createAnalysisJobService = (overrides = {}) => {
     analyze: analyzeResume,
     ...overrides
   };
-  const config = { ...DEFAULTS, ...(overrides.config || {}) };
+  const config = { ...DEFAULTS, ...overrides.config };
 
   /** jobId -> { job, file } waiting for a worker slot */
   const waiting = [];
@@ -284,7 +285,10 @@ const createAnalysisJobService = (overrides = {}) => {
    * @returns {Promise<{ job: Object, created: boolean }>}
    * @throws {credits.CreditError | ServiceBusyError}
    */
-  const submit = async ({ userId, idempotencyKey, file }) => {
+  const submit = async ({ userId: rawUserId, idempotencyKey: rawKey, file }) => {
+    const userId = toObjectId(rawUserId);
+    const idempotencyKey = String(rawKey);
+
     const existing = await AnalysisJob.findOne({ userId, idempotencyKey });
     if (existing) return { job: existing, created: false };
 
@@ -330,7 +334,7 @@ const createAnalysisJobService = (overrides = {}) => {
    * @returns {Promise<{ job: Object, report: Object | null } | null>}
    */
   const getForUser = async (jobId, userId) => {
-    const job = await AnalysisJob.findOne({ _id: jobId, userId }).lean();
+    const job = await AnalysisJob.findOne({ _id: toObjectId(jobId), userId: toObjectId(userId) }).lean();
     if (!job) return null;
     const report = job.status === 'succeeded' && job.resumeAnalysisId
       ? await ResumeAnalysis.findById(job.resumeAnalysisId).select('-raw').lean()
@@ -386,8 +390,8 @@ const createAnalysisJobService = (overrides = {}) => {
   const start = () => {
     if (reapTimer) return;
     const run = () => reapStale().catch((error) => console.error('[jobs] reaper failed:', error));
-    run();
-    reapTimer = setInterval(run, config.reapIntervalMs);
+    void run();
+    reapTimer = setInterval(() => { void run(); }, config.reapIntervalMs);
     reapTimer.unref?.();
   };
 
@@ -409,7 +413,7 @@ const createAnalysisJobService = (overrides = {}) => {
     if (active.size > 0) {
       let timer;
       const grace = new Promise((resolve) => { timer = setTimeout(resolve, graceMs); });
-      await Promise.race([Promise.allSettled([...active.values()]), grace]);
+      await Promise.race([Promise.allSettled(active.values()), grace]);
       clearTimeout(timer);
     }
 
@@ -424,7 +428,7 @@ const createAnalysisJobService = (overrides = {}) => {
   /** Resolves when nothing is queued or running. For tests. */
   const idle = async () => {
     while (active.size > 0 || waiting.length > 0) {
-      await Promise.allSettled([...active.values()]);
+      await Promise.allSettled(active.values());
     }
   };
 

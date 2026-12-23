@@ -73,3 +73,29 @@ test('documents that are not resumes are refused', () => {
     ['too little text', false]
   );
 });
+
+test('section and contact detection handle the ways real resumes are written', () => {
+  const variants = [
+    'B.Tech in Computer Science, CGPA 8.9',
+    'EDUCATION:\nBachelor of Engineering',
+    'M. Tech, Example University'
+  ];
+  for (const line of variants) {
+    assert.ok(looksLikeResume(`${line}\n${'filler word '.repeat(40)}`).sections.includes('education'), line);
+  }
+
+  const body = 'Experience\nBuilt things.\nSkills\nGo, Kafka\n' + 'filler word '.repeat(40);
+  assert.equal(looksLikeResume(body).ok, false, 'two sections and no contact is not enough');
+  assert.equal(looksLikeResume(`${body}\n+91 98765-43210`).ok, true);
+  assert.equal(looksLikeResume(`${body}\ngithub.com/someone`).ok, true);
+  assert.equal(looksLikeResume(`${body}\nme@example.com`).ok, true);
+  assert.equal(looksLikeResume(`${body}\nexperienced @ scale`).ok, false);
+});
+
+test('pathological whitespace is handled in linear time', () => {
+  const hostile = `${' '.repeat(200000)}x\n${'9 '.repeat(100000)}`;
+  const startedAt = Date.now();
+  capResumeText(hostile);
+  looksLikeResume(hostile);
+  assert.ok(Date.now() - startedAt < 1000);
+});

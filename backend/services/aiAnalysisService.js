@@ -42,7 +42,7 @@ const FALLBACK_MODELS = envFallbacks.length > 0
   : ['z-ai/glm-5.3:free', 'nvidia/nemotron-3-ultra-550b-a55b:free'];
 
 const positiveInt = (value, fallback) => {
-  const n = parseInt(value, 10);
+  const n = Number.parseInt(value, 10);
   return Number.isFinite(n) && n > 0 ? n : fallback;
 };
 
@@ -283,6 +283,24 @@ const buildModelQueue = (requested, useFallbacks = true) => {
 };
 
 /**
+ * One log line for a failed model call. OpenRouter puts the actual reason in
+ * the response body ("No endpoints found for <model>", data-policy blocks,
+ * rate limits); axios' own message is only "Request failed with status code N".
+ *
+ * @param {Error} error - The failure
+ * @param {number} timeout - The deadline the call was given, in ms
+ * @returns {string}
+ */
+const describeFailure = (error, timeout) => {
+  const timedOut = error.code === 'ERR_CANCELED' || error.name === 'TimeoutError' || error.name === 'AbortError';
+  if (timedOut) return `no complete reply within ${timeout}ms`;
+
+  const status = error.response ? `HTTP ${error.response.status}: ` : '';
+  const upstream = error.response?.data?.error?.message;
+  return `${status}${error.message}${upstream ? ` - ${upstream}` : ''}`;
+};
+
+/**
  * Run a prompt through the model queue until one returns parseable JSON.
  * A model that errors, returns unparseable output, or returns JSON that fails
  * `validate` is treated the same way: move on to the next one. Stops early once the time budget is exhausted so
@@ -326,15 +344,7 @@ const runWithFallbacks = async ({
       console.log(`[${label}] Success with model ${model} in ${Date.now() - startedAt}ms`);
       return { success: true, data, raw, model };
     } catch (error) {
-      const status = error.response ? ` (HTTP ${error.response.status})` : '';
-      // OpenRouter puts the actual reason in the body ("No endpoints found for
-      // <model>", data-policy blocks, rate limits). axios' message alone is
-      // just "Request failed with status code 404".
-      const upstream = error.response?.data?.error?.message;
-      const detail = upstream ? ` - ${upstream}` : '';
-      const timedOut = error.code === 'ERR_CANCELED' || error.name === 'TimeoutError' || error.name === 'AbortError';
-      const message = timedOut ? `no complete reply within ${timeout}ms` : error.message;
-      console.error(`[${label}] Model ${model} failed after ${Date.now() - startedAt}ms${status}: ${message}${detail}`);
+      console.error(`[${label}] Model ${model} failed after ${Date.now() - startedAt}ms: ${describeFailure(error, timeout)}`);
       lastError = error;
     }
   }

@@ -133,8 +133,20 @@ const computeOverallScore = (dimensions) => {
   return weightUsed > 0 ? Math.round(weighted / weightUsed) : 0;
 };
 
-const verdictFor = (overall) => (overall >= 75 ? 'Pass' : overall >= 60 ? 'Borderline' : 'Reject');
-const riskLevelFor = (overall) => (overall >= 75 ? 'Low' : overall >= 60 ? 'Medium' : 'High');
+const PASS_THRESHOLD = 75;
+const BORDERLINE_THRESHOLD = 60;
+
+const verdictFor = (overall) => {
+  if (overall >= PASS_THRESHOLD) return 'Pass';
+  if (overall >= BORDERLINE_THRESHOLD) return 'Borderline';
+  return 'Reject';
+};
+
+const riskLevelFor = (overall) => {
+  if (overall >= PASS_THRESHOLD) return 'Low';
+  if (overall >= BORDERLINE_THRESHOLD) return 'Medium';
+  return 'High';
+};
 
 // ─── Public API ──────────────────────────────────────────────
 

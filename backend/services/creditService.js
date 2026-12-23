@@ -13,7 +13,14 @@
  *    stale-job reaper can still find and return the credit.
  */
 
+const mongoose = require('mongoose');
 const UserPlan = require('../models/UserPlan');
+
+/**
+ * Ids arrive from request-derived values. Casting them here means a query can
+ * only ever compare against an ObjectId, never against an operator object.
+ */
+const toObjectId = (value) => new mongoose.Types.ObjectId(String(value));
 
 class CreditError extends Error {
   /**
@@ -35,7 +42,9 @@ class CreditError extends Error {
  * @returns {Promise<{ userPlanId: import('mongoose').Types.ObjectId, isUnlimited: boolean }>}
  * @throws {CreditError} When the user has no usable plan or no credits
  */
-const reserveCredit = async (userId, jobId) => {
+const reserveCredit = async (rawUserId, rawJobId) => {
+  const userId = toObjectId(rawUserId);
+  const jobId = toObjectId(rawJobId);
   const userPlans = await UserPlan.find({ userId, isActive: true })
     .populate('planId')
     .sort({ purchasedAt: -1 });
@@ -77,7 +86,9 @@ const reserveCredit = async (userId, jobId) => {
  * @param {string} userId
  * @param {import('mongoose').Types.ObjectId} jobId
  */
-const settleCredit = async (userId, jobId) => {
+const settleCredit = async (rawUserId, rawJobId) => {
+  const userId = toObjectId(rawUserId);
+  const jobId = toObjectId(rawJobId);
   await UserPlan.updateOne({ userId, pendingJobs: jobId }, { $pull: { pendingJobs: jobId } });
 };
 
@@ -90,7 +101,9 @@ const settleCredit = async (userId, jobId) => {
  * @param {import('mongoose').Types.ObjectId} jobId
  * @returns {Promise<boolean>} True if a credit was returned by this call
  */
-const refundCredit = async (userId, jobId) => {
+const refundCredit = async (rawUserId, rawJobId) => {
+  const userId = toObjectId(rawUserId);
+  const jobId = toObjectId(rawJobId);
   const result = await UserPlan.updateOne(
     { userId, pendingJobs: jobId },
     { $inc: { creditsLeft: 1 }, $pull: { pendingJobs: jobId } }
@@ -100,6 +113,7 @@ const refundCredit = async (userId, jobId) => {
 
 module.exports = {
   CreditError,
+  toObjectId,
   reserveCredit,
   settleCredit,
   refundCredit
