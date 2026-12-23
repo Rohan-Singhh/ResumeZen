@@ -33,10 +33,8 @@ const parseModelList = (value) =>
 const DEFAULT_MODEL = (process.env.OPENROUTER_MODEL || '').trim() || 'google/gemma-4-31b-it:free';
 
 /**
- * Fallback chain, tried in order after the requested model.
- * Deliberately short: the browser gives up at 90s (axios.defaults.timeout) and
- * OCR has already spent part of that budget, so a long chain just guarantees
- * the client disconnects before the server finishes.
+ * Fallback chain, tried in order after the default model. Kept short: each
+ * extra model is another full timeout the user may wait through.
  */
 const envFallbacks = parseModelList(process.env.OPENROUTER_FALLBACK_MODELS);
 const FALLBACK_MODELS = envFallbacks.length > 0
@@ -48,10 +46,19 @@ const positiveInt = (value, fallback) => {
   return Number.isFinite(n) && n > 0 ? n : fallback;
 };
 
+/**
+ * Resume analysis runs in a background job (analysisJobService.js), so its
+ * budget is set by how long a user will watch a progress screen, not by a
+ * browser request timeout.
+ */
 /** Budget for the whole model chain, in ms. */
-const AI_TOTAL_BUDGET_MS = positiveInt(process.env.AI_TOTAL_BUDGET_MS, 60000);
+const AI_TOTAL_BUDGET_MS = positiveInt(process.env.AI_TOTAL_BUDGET_MS, 120000);
 /** Hard deadline for a single model call, in ms. */
-const AI_PER_CALL_TIMEOUT_MS = positiveInt(process.env.AI_PER_CALL_TIMEOUT_MS, 20000);
+const AI_PER_CALL_TIMEOUT_MS = positiveInt(process.env.AI_PER_CALL_TIMEOUT_MS, 45000);
+
+/** Job matching is still answered inside one HTTP request the browser abandons at 90s. */
+const SYNC_TOTAL_BUDGET_MS = 60000;
+const SYNC_PER_CALL_TIMEOUT_MS = 20000;
 
 /**
  * The response schema, defined once so the system prompt and the user prompt
@@ -424,7 +431,9 @@ Analyze the Available Jobs against the User Profile and return the JSON array of
     userPrompt,
     maxTokens: 2000,
     temperature: 0.2,
-    label: 'matchJobs'
+    label: 'matchJobs',
+    totalBudgetMs: SYNC_TOTAL_BUDGET_MS,
+    perCallTimeoutMs: SYNC_PER_CALL_TIMEOUT_MS
   });
 
   if (!result.success) {

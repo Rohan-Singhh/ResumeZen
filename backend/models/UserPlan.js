@@ -26,6 +26,12 @@ const UserPlanSchema = new mongoose.Schema({
   isActive: {
     type: Boolean,
     default: true,
+  },
+  // Analysis jobs holding a credit from this plan that have not finished yet.
+  // Written in the same update as the decrement (see services/creditService.js).
+  pendingJobs: {
+    type: [mongoose.Schema.Types.ObjectId],
+    default: [],
   }
 }, { timestamps: true });
 
