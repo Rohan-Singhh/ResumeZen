@@ -7,31 +7,7 @@
 const { extractTextFromBuffer } = require('./ocrService');
 const { analyzeResume } = require('./aiAnalysisService');
 const ResumeAnalysis = require('../models/ResumeAnalysis');
-
-// Section limits (in characters or items)
-const SECTION_LIMITS = {
-  education: 1000, // max 1000 chars
-  qualification: 1000, // max 1000 chars
-  skills: 400, // 20 skills * 20 chars
-  workExperience: 2000, // max 2000 chars
-  certifications: 400, // 20 certs * 20 chars
-  summary: 500, // max 500 chars
-  projects: 1000, // max 1000 chars
-};
-
-// Helper to truncate a section in the text
-function truncateSection(text, section, maxLen) {
-  // Regex to find section header and up to next section or end.
-  // NOTE: the character class must be escaped as `\\s\\S` — inside a template
-  // literal `\s` collapses to a bare `s`, which previously compiled this to
-  // `[sS]{0,N}` and meant truncation never actually fired.
-  const regex = new RegExp(`(${section})([\\s\\S]{0,${maxLen * 2}})`, 'i');
-  const match = text.match(regex);
-  if (match && match[2].length > maxLen) {
-    return text.replace(match[0], match[1] + match[2].slice(0, maxLen) + '\n[Truncated]');
-  }
-  return text;
-}
+const { capResumeText } = require('./resumeText');
 
 /**
  * Build the statistics block the frontend shows alongside extracted text.
@@ -258,10 +234,10 @@ function normalizeAnalysis(ai, { likelyName } = {}) {
 const analyzeExtraction = async (extraction, options = {}) => {
   try {
     const pdfUrl = options.resumeUrl;
-    // Truncate overly long sections before AI
-    let truncatedText = extraction.data.extractedText;
-    for (const [section, maxLen] of Object.entries(SECTION_LIMITS)) {
-      truncatedText = truncateSection(truncatedText, section, maxLen);
+    // Cap the total length only; every section reaches the model intact.
+    const { text: truncatedText, truncated } = capResumeText(extraction.data.extractedText);
+    if (truncated) {
+      console.warn('[analyzeExtraction] Resume text exceeded the cap and was cut from the tail');
     }
     // Analyze the extracted text with AI
     const analysis = await analyzeResumeWithAI(truncatedText, options);
