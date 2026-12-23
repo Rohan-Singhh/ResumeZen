@@ -306,6 +306,8 @@ All routes are under `/api`. Authenticated routes expect the session JWT in the
 | `GET` `PUT` `DELETE` | `/profile` | yes | Read, update or delete the account |
 | `POST` | `/support` | no | Send a support message |
 
+`GET /health` (outside `/api`) reports uptime and the time of one database round trip.
+
 Submitting a resume:
 
 ```bash
@@ -426,6 +428,16 @@ the full suite on every pull request.
 | Frontend | Vercel | Root directory `frontend`. Set the `VITE_*` variables. |
 | Backend | Render | Root directory `backend`, start command `npm start`. Node version comes from `engines` in `package.json`. |
 | Database | MongoDB Atlas | Indexes are created on startup. |
+
+Two things decide how fast the deployed app feels, and neither is in the code:
+
+- **Put the API and the database in the same region.** Every query pays one
+  round trip to the database. `GET /health` reports it as `database.pingMs`:
+  single digits means they are co-located, hundreds means they are not.
+- **Keep the API awake.** A free instance sleeps after 15 minutes without
+  traffic and the next visitor waits for a cold start. Set the repository
+  variable `API_BASE_URL` to enable the keep-warm workflow, or point an
+  uptime monitor at `/health`.
 
 When a change touches the upload contract, deploy the frontend first: the
 client accepts both the job response and the older synchronous one.
