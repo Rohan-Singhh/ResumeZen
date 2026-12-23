@@ -95,7 +95,6 @@ const FAILURES = {
     "Today's free analysis capacity is used up. Your credit has been refunded. Please try again in a little while.",
     503
   ),
-  storage: () => new JobFailure('STORAGE_FAILED', 'We could not store your resume. Please try again.', 502),
   interrupted: () => new JobFailure(
     'INTERRUPTED',
     'The analysis was interrupted before it finished. Your credit has been refunded. Please try again.',
@@ -141,6 +140,12 @@ const createAnalysisJobService = (overrides = {}) => {
   const waiting = [];
   /** jobId -> Promise of the running job */
   const active = new Map();
+  /** File uploads still in flight, including ones whose job has already failed. */
+  const cleanups = new Set();
+  const trackCleanup = (promise) => {
+    cleanups.add(promise);
+    promise.finally(() => cleanups.delete(promise));
+  };
   let accepting = true;
   /** Uploads past the admission check but not yet in `waiting`. */
   let admitting = 0;
@@ -271,36 +276,54 @@ const createAnalysisJobService = (overrides = {}) => {
         .sort({ createdAt: -1 }).select(ANALYSIS_FIELDS.join(' ')).lean()
       : null;
 
-    // Store the file and extract its text concurrently. Extraction reads the
-    // bytes already in memory, so storage is off the critical path.
-    const [uploadSettled, extractionSettled] = await Promise.allSettled([
-      deps.uploadFile(file.buffer, file.name || 'resume.pdf'),
-      saved ? null : deps.extractText(file.buffer, file.mime)
-    ]);
+    // Storing the file runs alongside everything else and is only waited for
+    // at the end, so a slow store never delays the analysis. It also cannot
+    // fail it: the report is what the user paid for, and the stored copy is
+    // only a link back to the file. If the store gives up, the report is
+    // saved without that link.
+    //
+    // The file is recorded on the job the moment it lands, so that whatever
+    // fails the job afterwards knows to remove it. If the job is already gone
+    // by then, nobody else knows about the file: remove it here.
+    const uploading = deps.uploadFile(file.buffer, file.name || 'resume.pdf').then(
+      async (stored) => {
+        try {
+          await advance(job._id, {
+            'file.url': stored.secure_url,
+            'file.publicId': stored.publicId,
+            'file.resourceType': stored.resourceType
+          });
+          return stored;
+        } catch (error) {
+          // The job was failed or removed while the file was uploading (or
+          // the record could not be written). Either way no job owns the
+          // file, so remove it; the cause is already logged by whoever
+          // failed the job.
+          console.warn(`[job ${job._id}] removing a file stored after the job ended: ${error.message}`);
+          await deps.deleteUpload(stored.publicId, stored.resourceType || 'image');
+          return null;
+        }
+      },
+      (error) => {
+        console.error(`[job ${job._id}] could not store the file; continuing without it:`, error?.message || error);
+        return null;
+      }
+    );
+    // Not awaited on the failure paths, so keep a handle for shutdown and tests.
+    trackCleanup(uploading);
 
-    if (uploadSettled.status === 'rejected') {
-      console.error(`[job ${job._id}] storage upload failed:`, uploadSettled.reason?.message);
-      throw FAILURES.storage();
+    let outcome;
+    if (saved) {
+      outcome = await reuseSaved(job, saved);
+    } else {
+      const [extractionSettled] = await Promise.allSettled([deps.extractText(file.buffer, file.mime)]);
+      outcome = await analyzeFresh(job, extractionSettled, startedAt);
     }
-    const uploaded = uploadSettled.value;
-    const discardUpload = () => deps.deleteUpload(uploaded.publicId, uploaded.resourceType || 'image');
 
-    // Record the upload first, so a failure from here on can clean it up. If
-    // the job is already gone nobody else knows about this file: remove it.
-    try {
-      await advance(job._id, {
-        'file.url': uploaded.secure_url,
-        'file.publicId': uploaded.publicId,
-        'file.resourceType': uploaded.resourceType
-      });
-    } catch (error) {
-      await discardUpload();
-      throw error;
-    }
-
-    const outcome = saved
-      ? await reuseSaved(job, saved)
-      : await analyzeFresh(job, extractionSettled, startedAt);
+    const uploaded = await uploading;
+    const discardUpload = async () => {
+      if (uploaded) await deps.deleteUpload(uploaded.publicId, uploaded.resourceType || 'image');
+    };
     const { analysisFields, extractMs, analyzeMs, source } = outcome;
 
     // Written last: nothing reaches history unless every step succeeded.
@@ -308,7 +331,7 @@ const createAnalysisJobService = (overrides = {}) => {
       userId: job.userId,
       planId: job.userPlanId,
       jobId: job._id,
-      resumeUrl: uploaded.secure_url,
+      resumeUrl: uploaded ? uploaded.secure_url : null,
       fileHash: job.fileHash,
       analysisVersion: deps.analysisVersion,
       ...analysisFields
@@ -640,8 +663,8 @@ const createAnalysisJobService = (overrides = {}) => {
 
   /** Resolves when nothing is queued or running. For tests. */
   const idle = async () => {
-    while (active.size > 0 || waiting.length > 0) {
-      await Promise.allSettled(active.values());
+    while (active.size > 0 || waiting.length > 0 || cleanups.size > 0) {
+      await Promise.allSettled([...active.values(), ...cleanups]);
     }
   };
 

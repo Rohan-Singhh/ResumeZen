@@ -29,9 +29,11 @@ const ResumeAnalysisSchema = new mongoose.Schema({
     ref: 'UserPlan',
     required: true,
   },
+  // Link to the stored copy of the file. Null when storing it failed: the
+  // analysis does not depend on the copy, so the report is saved regardless.
   resumeUrl: {
     type: String,
-    required: true,
+    default: null,
   },
   // The job that produced this report. Unique, so a job can never write two
   // reports; absent on records created before analysis moved to jobs.

@@ -8,6 +8,53 @@ const { cloudinary } = require('../config/cloudinary');
 const fs = require('fs');
 const path = require('path');
 const { Readable } = require('stream');
+const https = require('node:https');
+
+/** How long one upload attempt may go without progress before it is abandoned. */
+const UPLOAD_TIMEOUT_MS = 20000;
+const UPLOAD_ATTEMPTS = 2;
+const RETRY_DELAY_MS = 750;
+
+/**
+ * Whether an upload failure is worth a second attempt: a timeout, a dropped
+ * connection, or a server-side error. A 4xx (bad credentials, rejected file)
+ * will fail the same way again.
+ */
+const isRetryableUploadError = (error) => {
+  if (!error) return false;
+  if (error.name === 'TimeoutError' || error.http_code === 499) return true;
+  if (typeof error.http_code === 'number') return error.http_code >= 500;
+  return ['ECONNRESET', 'ETIMEDOUT', 'EPIPE', 'ECONNREFUSED', 'EAI_AGAIN', 'ENOTFOUND'].includes(error.code);
+};
+
+/**
+ * Run an upload, retrying a transient failure.
+ *
+ * @param {Function} attempt - Starts one upload and returns its promise
+ * @param {Object} options - { attempts, delayMs, isRetryable, sleep }
+ * @returns {Promise<Object>} The upload result
+ */
+const withUploadRetry = async (attempt, options = {}) => {
+  const {
+    attempts = UPLOAD_ATTEMPTS,
+    delayMs = RETRY_DELAY_MS,
+    isRetryable = isRetryableUploadError,
+    sleep = (ms) => new Promise((resolve) => { setTimeout(resolve, ms); })
+  } = options;
+
+  let lastError;
+  for (let tries = 1; tries <= attempts; tries += 1) {
+    try {
+      return await attempt(tries);
+    } catch (error) {
+      lastError = error;
+      if (tries === attempts || !isRetryable(error)) break;
+      console.warn(`Cloudinary upload attempt ${tries} failed (${error.message || error.code}); retrying`);
+      await sleep(delayMs);
+    }
+  }
+  throw lastError;
+};
 
 /**
  * Upload a PDF file to Cloudinary
@@ -268,7 +315,11 @@ const deleteFromCloudinary = async (fileUrl) => {
  * @param {string} originalName - Original filename
  * @returns {Promise<Object>} Cloudinary upload result
  */
-const uploadPdfFromBuffer = (buffer, originalName) => {
+const uploadPdfFromBuffer = (buffer, originalName) =>
+  withUploadRetry(() => streamUploadPdf(buffer, originalName));
+
+const streamUploadPdf = (buffer, originalName) => {
+  const startedAt = Date.now();
   return new Promise((resolve, reject) => {
     try {
       const uploadOptions = {
@@ -281,11 +332,19 @@ const uploadPdfFromBuffer = (buffer, originalName) => {
         filename_override: originalName,
         access_mode: 'public',
         flags: 'attachment',
+        // Fail a stalled attempt quickly enough to try again.
+        timeout: UPLOAD_TIMEOUT_MS,
+        // A connection of its own per attempt. Node keeps sockets alive and
+        // reuses them by default, and a retry on a socket the other side has
+        // already dropped fails the same way the first attempt did.
+        agent: new https.Agent({ keepAlive: false }),
       };
 
       const uploadStream = cloudinary.uploader.upload_stream(uploadOptions, (error, result) => {
         if (error) {
-          console.error('Cloudinary buffer upload error:', error);
+          // The elapsed time tells a stalled connection (near the timeout)
+          // from an immediate refusal.
+          console.error(`Cloudinary buffer upload error after ${Date.now() - startedAt}ms:`, error);
           reject(error);
         } else {
           const resourceType = result.resource_type || 'image';
@@ -347,6 +406,8 @@ const deleteUploadedFile = async (publicId, resourceType = 'image') => {
 };
 
 module.exports = {
+  withUploadRetry,
+  isRetryableUploadError,
   deleteUploadedFile,
   uploadPdf,
   uploadPdfFromBuffer,
