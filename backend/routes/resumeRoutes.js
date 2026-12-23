@@ -2,7 +2,7 @@
  * Resume Routes
  *
  * Two endpoints, both authenticated:
- *   POST /api/resume/analyze-upload — upload + OCR + AI analysis in one call
+ *   POST /api/resume/analyze-upload — upload + text extraction + AI analysis
  *   GET  /api/resume/history        — the user's past analyses
  *
  * The previous unauthenticated helpers (/parse, /parse-url, /extract-text,
@@ -13,8 +13,9 @@
 const express = require('express');
 const router = express.Router();
 const fileUpload = require('express-fileupload');
+const rateLimit = require('express-rate-limit');
 const { extractResumeTextFromBuffer, analyzeExtraction } = require('../services/resumeParserService');
-const { uploadPdfFromBuffer } = require('../services/uploadService');
+const { uploadPdfFromBuffer, deleteUploadedFile } = require('../services/uploadService');
 const { sniffFileType } = require('../services/fileType');
 const authMiddleware = require('../middleware/authMiddleware');
 const UserPlan = require('../models/UserPlan');
@@ -22,21 +23,35 @@ const ResumeAnalysis = require('../models/ResumeAnalysis');
 
 const MAX_UPLOAD_BYTES = 5 * 1024 * 1024; // 5MB
 
-// Middleware for handling file uploads
-router.use(fileUpload({
-  useTempFiles: false, // Avoid disk I/O, keep files in RAM
-  limits: { fileSize: MAX_UPLOAD_BYTES },
+// Parses the multipart body into RAM. Mounted on the upload route only, and
+// after authentication, so an anonymous caller cannot make the server buffer
+// megabytes before being turned away.
+const parseUpload = fileUpload({
+  useTempFiles: false,
+  limits: { fileSize: MAX_UPLOAD_BYTES, files: 1 },
   abortOnLimit: true
-}));
+});
+
+// Each analysis costs an OCR and a model call. Credits bound the total, this
+// bounds the rate for a single account (unlimited plans included).
+const analyzeLimiter = rateLimit({
+  windowMs: 10 * 60 * 1000,
+  max: 20,
+  standardHeaders: true,
+  legacyHeaders: false,
+  keyGenerator: (req) => `analyze:${req.user.userId}`,
+  message: { success: false, message: 'Too many analyses in a short time. Please wait a few minutes.' }
+});
 
 /**
  * Upload + Process directly from RAM
  * POST /api/resume/analyze-upload
  */
-router.post('/analyze-upload', authMiddleware, async (req, res) => {
+router.post('/analyze-upload', authMiddleware, analyzeLimiter, parseUpload, async (req, res) => {
   // Replaced with the real refund once a credit has been deducted, so the
   // catch-all below can return the credit for unexpected errors too.
   let refundCredit = async () => {};
+  let discardUpload = async () => {};
 
   try {
     if (!req.files || !req.files.resume) {
@@ -128,16 +143,20 @@ router.post('/analyze-upload', authMiddleware, async (req, res) => {
       throw new Error('Cloudinary upload failed: ' + uploadSettled.reason?.message);
     }
     const uploadResult = uploadSettled.value;
+    // From here on, a failure must not leave the file behind in storage.
+    discardUpload = () => deleteUploadedFile(uploadResult.publicId, uploadResult.resourceType);
 
     if (extractionSettled.status === 'rejected' || !extractionSettled.value.success) {
       const reason = extractionSettled.status === 'rejected'
         ? extractionSettled.reason?.message
         : extractionSettled.value.error;
+      console.warn(`[analyze-upload] Text extraction failed: ${reason}`);
       await refund('text extraction failed');
+      await discardUpload();
       return res.status(422).json({
         success: false,
-        message: 'Failed to read text from your resume',
-        error: reason
+        code: 'UNREADABLE',
+        message: 'Failed to read text from your resume'
       });
     }
 
@@ -154,6 +173,7 @@ router.post('/analyze-upload', authMiddleware, async (req, res) => {
 
     if (!processResult.success) {
       await refund('analysis failed');
+      await discardUpload();
       return res.status(422).json({
         success: false,
         code: processResult.code || 'ANALYSIS_FAILED',
@@ -179,10 +199,11 @@ router.post('/analyze-upload', authMiddleware, async (req, res) => {
     await refundCredit('unexpected error').catch((refundError) => {
       console.error('[analyze-upload] Refund failed:', refundError);
     });
+    await discardUpload();
+    // The cause is in the server log; internal error text stays off the wire.
     return res.status(500).json({
       success: false,
-      message: 'Error during analyze and upload',
-      error: error.message
+      message: 'Something went wrong while analyzing your resume. No credit was used.'
     });
   }
 });
@@ -204,7 +225,7 @@ router.get('/history', authMiddleware, async (req, res) => {
     return res.status(200).json({ success: true, data: history });
   } catch (error) {
     console.error('Error fetching resume analysis history:', error);
-    return res.status(500).json({ success: false, message: 'Error fetching history', error: error.message });
+    return res.status(500).json({ success: false, message: 'Error fetching history' });
   }
 });
 
