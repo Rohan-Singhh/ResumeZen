@@ -1,14 +1,15 @@
 import { useQuery } from '@tanstack/react-query';
-import { getResumeHistory } from '../services/resumeService';
+import { resumeHistoryQuery } from '../services/resumeService';
 import { useAuth } from '../context/AuthContext';
 
 export function useResumeHistory() {
-  const { currentUser } = useAuth();
+  const { hasSession } = useAuth();
 
   return useQuery({
-    queryKey: ['resumeHistory', currentUser?._id],
-    queryFn: getResumeHistory,
-    // Only with a real backend session; the optimistic sign-in user has no _id
-    enabled: !!currentUser?._id,
+    ...resumeHistoryQuery,
+    // Gated on the session token, not on the profile. AuthContext also
+    // prefetches this query as soon as a session exists, so by the time a
+    // dashboard page mounts the data is usually already in the cache.
+    enabled: hasSession,
   });
 }
