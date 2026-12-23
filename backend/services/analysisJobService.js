@@ -214,6 +214,51 @@ const createAnalysisJobService = (overrides = {}) => {
 
   // ─── The pipeline ──────────────────────────────────────────
 
+  /** Use the analysis of a report already saved for an identical file. */
+  const reuseSaved = async (job, saved) => {
+    await advance(job._id, { stage: 'saving', reuse: 'shared' });
+    return { analysisFields: pickAnalysis(saved), extractMs: 0, analyzeMs: 0, source: 'a saved report' };
+  };
+
+  /** Check the extracted text and run it through the model chain. */
+  const analyzeFresh = async (job, extractionSettled, startedAt) => {
+    if (extractionSettled.status === 'rejected') {
+      console.warn(`[job ${job._id}] text extraction failed:`, extractionSettled.reason?.message);
+      throw FAILURES.unreadable();
+    }
+    const extraction = extractionSettled.value;
+    const extractMs = Date.now() - startedAt;
+
+    const { text, truncated } = capResumeText(extraction.text);
+    if (truncated) console.warn(`[job ${job._id}] resume text exceeded the cap and was cut from the tail`);
+
+    // Refuse documents that are not resumes before paying for a model call.
+    if (!looksLikeResume(text).ok) throw FAILURES.notAResume();
+
+    await advance(job._id, { stage: 'analyzing', 'timings.extractMs': extractMs });
+    const analyzeStartedAt = Date.now();
+    const analysis = await deps.analyze(text);
+    if (!analysis.success) {
+      console.error(`[job ${job._id}] analysis failed:`, analysis.error);
+      // Every model saying "rate limited" is not a fault; say so plainly.
+      throw analysis.reason === 'rate_limited' ? FAILURES.capacity() : FAILURES.analysisUnavailable();
+    }
+    const analyzeMs = Date.now() - analyzeStartedAt;
+
+    await advance(job._id, { stage: 'saving', 'timings.analyzeMs': analyzeMs });
+    return {
+      analysisFields: {
+        ...analysis.data.structured,
+        aiModel: analysis.data.model,
+        textSource: extraction.source,
+        raw: analysis.data.raw || null
+      },
+      extractMs,
+      analyzeMs,
+      source: `${analysis.data.model}, text via ${extraction.source}`
+    };
+  };
+
   const runPipeline = async (job, file) => {
     const startedAt = Date.now();
 
@@ -253,48 +298,10 @@ const createAnalysisJobService = (overrides = {}) => {
       throw error;
     }
 
-    let analysisFields;
-    let extractMs = 0;
-    let analyzeMs = 0;
-    let source;
-
-    if (saved) {
-      analysisFields = pickAnalysis(saved);
-      source = 'a saved report';
-      await advance(job._id, { stage: 'saving', reuse: 'shared' });
-    } else {
-      if (extractionSettled.status === 'rejected') {
-        console.warn(`[job ${job._id}] text extraction failed:`, extractionSettled.reason?.message);
-        throw FAILURES.unreadable();
-      }
-      const extraction = extractionSettled.value;
-      extractMs = Date.now() - startedAt;
-
-      const { text, truncated } = capResumeText(extraction.text);
-      if (truncated) console.warn(`[job ${job._id}] resume text exceeded the cap and was cut from the tail`);
-
-      // Refuse documents that are not resumes before paying for a model call.
-      if (!looksLikeResume(text).ok) throw FAILURES.notAResume();
-
-      await advance(job._id, { stage: 'analyzing', 'timings.extractMs': extractMs });
-      const analyzeStartedAt = Date.now();
-      const analysis = await deps.analyze(text);
-      if (!analysis.success) {
-        console.error(`[job ${job._id}] analysis failed:`, analysis.error);
-        // Every model saying "rate limited" is not a fault; say so plainly.
-        throw analysis.reason === 'rate_limited' ? FAILURES.capacity() : FAILURES.analysisUnavailable();
-      }
-      analyzeMs = Date.now() - analyzeStartedAt;
-
-      await advance(job._id, { stage: 'saving', 'timings.analyzeMs': analyzeMs });
-      analysisFields = {
-        ...analysis.data.structured,
-        aiModel: analysis.data.model,
-        textSource: extraction.source,
-        raw: analysis.data.raw || null
-      };
-      source = `${analysis.data.model}, text via ${extraction.source}`;
-    }
+    const outcome = saved
+      ? await reuseSaved(job, saved)
+      : await analyzeFresh(job, extractionSettled, startedAt);
+    const { analysisFields, extractMs, analyzeMs, source } = outcome;
 
     // Written last: nothing reaches history unless every step succeeded.
     const report = await ResumeAnalysis.create({

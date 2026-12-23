@@ -243,3 +243,11 @@ test('rate-limit headers are parsed in every form the provider uses', () => {
     { remainingRequests: 99, remainingTokens: 7496, resetRequestsMs: 864000, resetTokensMs: 3780, retryAfterMs: null }
   );
 });
+
+test('malformed or hostile duration headers are rejected quickly', () => {
+  for (const bad of ['5x', 's', '1.2.3s', '10m5', `${'1'.repeat(5000)}s`, '9'.repeat(40)]) {
+    assert.equal(llm.parseDurationMs(bad), null, bad.slice(0, 20));
+  }
+  assert.equal(llm.parseDurationMs('0.5s'), 500);
+  assert.equal(llm.parseDurationMs('2m0.5s'), 120500);
+});

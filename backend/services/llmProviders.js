@@ -144,22 +144,34 @@ const resetAvailability = () => {
  * @param {string|number|undefined} value
  * @returns {number|null} Milliseconds, or null when absent or unreadable
  */
+const UNIT_MS = { h: 3600000, m: 60000, s: 1000, ms: 1 };
+
 const parseDurationMs = (value) => {
   if (value === undefined || value === null || value === '') return null;
   const text = String(value).trim();
-  if (/^\d+(\.\d+)?$/.test(text)) return Math.round(Number(text) * 1000);
+  if (text.length > 32) return null;
 
+  const plain = Number(text);
+  if (Number.isFinite(plain)) return Math.round(plain * 1000);
+
+  // Walk the string by hand: a number, then a unit, repeated. This runs on a
+  // header an upstream server controls, so no backtracking pattern.
   let total = 0;
-  let matched = false;
-  for (const [, amount, unit] of text.matchAll(/(\d+(?:\.\d+)?)(ms|h|m|s)/g)) {
-    matched = true;
-    const n = Number(amount);
-    if (unit === 'h') total += n * 3600000;
-    else if (unit === 'm') total += n * 60000;
-    else if (unit === 's') total += n * 1000;
-    else total += n;
+  let digits = '';
+  for (let i = 0; i < text.length; i += 1) {
+    const ch = text[i];
+    if ((ch >= '0' && ch <= '9') || ch === '.') {
+      digits += ch;
+      continue;
+    }
+    const unit = ch === 'm' && text[i + 1] === 's' ? 'ms' : ch;
+    const amount = Number(digits);
+    if (digits === '' || !Number.isFinite(amount) || !(unit in UNIT_MS)) return null;
+    total += amount * UNIT_MS[unit];
+    digits = '';
+    if (unit === 'ms') i += 1;
   }
-  return matched ? Math.round(total) : null;
+  return digits === '' ? Math.round(total) : null;
 };
 
 const toInt = (value) => {
