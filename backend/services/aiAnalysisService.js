@@ -15,10 +15,21 @@ const OPENROUTER_URL = 'https://openrouter.ai/api/v1/chat/completions';
 
 /**
  * Single source of truth for model selection. Routes and the frontend must not
- * hardcode their own defaults — they previously disagreed three ways, which
- * meant most requests burned a failed call before falling back.
+ * hardcode their own defaults.
+ *
+ * Both values are overridable from the environment (OPENROUTER_MODEL and
+ * OPENROUTER_FALLBACK_MODELS, comma-separated). OpenRouter retires model IDs,
+ * free ones especially, and a retired ID answers 404 "no endpoints found" —
+ * which took every analysis down when the previous hardcoded chain aged out.
+ * Swapping a model must be a config change, not a deploy.
  */
-const DEFAULT_MODEL = 'stealth/ox-alpha';
+const parseModelList = (value) =>
+  String(value || '')
+    .split(',')
+    .map(m => m.trim())
+    .filter(Boolean);
+
+const DEFAULT_MODEL = (process.env.OPENROUTER_MODEL || '').trim() || 'google/gemma-4-31b-it:free';
 
 /**
  * Fallback chain, tried in order after the requested model.
@@ -26,10 +37,10 @@ const DEFAULT_MODEL = 'stealth/ox-alpha';
  * OCR has already spent part of that budget, so a long chain just guarantees
  * the client disconnects before the server finishes.
  */
-const FALLBACK_MODELS = [
-  'google/gemini-2.0-flash-exp:free',
-  'mistralai/mistral-7b-instruct:free'
-];
+const envFallbacks = parseModelList(process.env.OPENROUTER_FALLBACK_MODELS);
+const FALLBACK_MODELS = envFallbacks.length > 0
+  ? envFallbacks
+  : ['z-ai/glm-5.3:free', 'nvidia/nemotron-3-ultra-550b-a55b:free'];
 
 /** Per-request budget for the whole model chain, in ms. */
 const AI_TOTAL_BUDGET_MS = 60000;
@@ -145,7 +156,7 @@ Do not grade on effort or sympathy. Do not reward length. Do not penalize a cand
 If the resume is genuinely strong, say so and score it high. Populate strengths honestly rather than leaving it empty.`;
 
   // A few providers need the "JSON only" instruction restated to behave.
-  if (model && /llama|mistral|gemini|gpt|claude|deepseek|qwen/i.test(model)) {
+  if (model && /llama|mistral|gemini|gemma|glm|nemotron|gpt|claude|deepseek|qwen/i.test(model)) {
     return `${base}
 
 Return only the JSON object. No markdown formatting, no explanation, no text outside the JSON structure. The output must be directly parseable by JSON.parse().`;
@@ -286,7 +297,12 @@ const runWithFallbacks = async ({ models, systemPrompt, userPrompt, maxTokens, t
       return { success: true, data: parsed, raw, model };
     } catch (error) {
       const status = error.response ? ` (HTTP ${error.response.status})` : '';
-      console.error(`[${label}] Model ${model} failed${status}: ${error.message}`);
+      // OpenRouter puts the actual reason in the body ("No endpoints found for
+      // <model>", data-policy blocks, rate limits). axios' message alone is
+      // just "Request failed with status code 404".
+      const upstream = error.response?.data?.error?.message;
+      const detail = upstream ? ` - ${upstream}` : '';
+      console.error(`[${label}] Model ${model} failed${status}: ${error.message}${detail}`);
       lastError = error;
     }
   }
