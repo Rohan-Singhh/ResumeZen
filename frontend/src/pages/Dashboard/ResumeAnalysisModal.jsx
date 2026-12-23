@@ -41,7 +41,7 @@ function describeError(err) {
   if (code === 'UNREADABLE') {
     return "We couldn't read any text from this file. If it's a scanned image, export a text-based PDF and try again. No credit was used.";
   }
-  if (code === 'STILL_RUNNING') return data.message;
+  if (code === 'STILL_RUNNING' || code === 'CAPACITY') return data.message;
   if (status === 403) return "You don't have any credits left. Choose a plan to keep analyzing.";
   if (status === 429) return 'Too many requests right now. Please wait a few minutes and try again.';
   if (status === 400 || status === 413) return data?.message || "This file couldn't be processed. Try a different PDF under 5 MB.";
@@ -234,7 +234,9 @@ export default function ResumeAnalysisModal({ fileDetails, open, onClose, onView
               : 'Nothing flagged'}
           </h3>
           <p className="t-body mx-auto mt-1.5 max-w-xs">
-            Your score, the recruiter&apos;s notes and the keywords you&apos;re missing are ready to read.
+            {result.reused === 'own'
+              ? "You've analyzed this exact file before, so here is that report. No credit was used."
+              : "Your score, the recruiter's notes and the keywords you're missing are ready to read."}
           </p>
           <div className="mt-7 flex flex-col-reverse gap-2.5 sm:flex-row">
             <Button variant="ghost" onClick={onClose} className="flex-1">Later</Button>

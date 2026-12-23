@@ -40,6 +40,12 @@ const ResumeAnalysisSchema = new mongoose.Schema({
     ref: 'AnalysisJob',
   },
 
+  // SHA-256 of the uploaded file and the prompt version that analysed it.
+  // Together they identify "the same analysis": an identical file under the
+  // same prompt gets the same report, so the model need not run again.
+  fileHash: { type: String, default: null },
+  analysisVersion: { type: String, default: null },
+
   // ─── Extraction ──────────────────────────────────────────
   contactInformation: {
     name: { type: String, default: 'NA' },
@@ -59,8 +65,12 @@ const ResumeAnalysisSchema = new mongoose.Schema({
         company: { type: String, default: 'NA' },
         position: { type: String, default: 'NA' },
         duration: { type: String, default: 'NA' },
-        responsibilities: { type: [String], default: [] },
-        achievements: { type: [String], default: [] }
+        // Number of bullets for the role that state a measurable result.
+        achievementCount: { type: Number, default: 0, min: 0 },
+        // Written by reports from before the model stopped copying bullets
+        // back; kept so those records still load.
+        responsibilities: { type: [String], default: undefined },
+        achievements: { type: [String], default: undefined }
       }
     ],
     default: []
@@ -152,5 +162,7 @@ const ResumeAnalysisSchema = new mongoose.Schema({
 // History is always read as "this user's analyses, newest first"
 ResumeAnalysisSchema.index({ userId: 1, createdAt: -1 });
 ResumeAnalysisSchema.index({ jobId: 1 }, { unique: true, sparse: true });
+// Lookup of a saved report for an uploaded file, newest first
+ResumeAnalysisSchema.index({ fileHash: 1, analysisVersion: 1, createdAt: -1 }, { sparse: true });
 
 module.exports = mongoose.model('ResumeAnalysis', ResumeAnalysisSchema);

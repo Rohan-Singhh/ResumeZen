@@ -36,7 +36,8 @@ const credits = require('./creditService');
 const { toObjectId } = credits;
 const { uploadPdfFromBuffer, deleteUploadedFile } = require('./uploadService');
 const { extractResumeText } = require('./textExtractionService');
-const { analyzeResume } = require('./aiAnalysisService');
+const crypto = require('node:crypto');
+const { analyzeResume, ANALYSIS_VERSION } = require('./aiAnalysisService');
 const { capResumeText, looksLikeResume } = require('./resumeText');
 
 const positiveInt = (value, fallback) => {
@@ -89,6 +90,11 @@ const FAILURES = {
     'Our AI models could not analyze your resume right now. Your credit has been refunded. Please try again later.',
     503
   ),
+  capacity: () => new JobFailure(
+    'CAPACITY',
+    "Today's free analysis capacity is used up. Your credit has been refunded. Please try again in a little while.",
+    503
+  ),
   storage: () => new JobFailure('STORAGE_FAILED', 'We could not store your resume. Please try again.', 502),
   interrupted: () => new JobFailure(
     'INTERRUPTED',
@@ -99,6 +105,21 @@ const FAILURES = {
 };
 
 const isDuplicateKey = (error) => error?.code === 11000;
+
+const sha256 = (buffer) => crypto.createHash('sha256').update(buffer).digest('hex');
+
+/**
+ * What makes up "the analysis" in a report: everything derived from the file
+ * and nothing that belongs to an account (owner, plan, job, file link).
+ */
+const ANALYSIS_FIELDS = [
+  'contactInformation', 'summary', 'skills', 'workExperience', 'education', 'certifications',
+  'strengths', 'recruiterScreening', 'atsOptimization', 'technicalDepth', 'impactAndOwnership',
+  'rubric', 'overallScore', 'hiringRiskLevel', 'aiModel', 'textSource'
+];
+
+const pickAnalysis = (report) =>
+  Object.fromEntries(ANALYSIS_FIELDS.filter((key) => report[key] !== undefined).map((key) => [key, report[key]]));
 
 const RESTARTING = 'The server is restarting. Please try again in a moment.';
 
@@ -111,6 +132,7 @@ const createAnalysisJobService = (overrides = {}) => {
     deleteUpload: deleteUploadedFile,
     extractText: extractResumeText,
     analyze: analyzeResume,
+    analysisVersion: ANALYSIS_VERSION,
     ...overrides
   };
   const config = { ...DEFAULTS, ...overrides.config };
@@ -192,14 +214,68 @@ const createAnalysisJobService = (overrides = {}) => {
 
   // ─── The pipeline ──────────────────────────────────────────
 
+  /** Use the analysis of a report already saved for an identical file. */
+  const reuseSaved = async (job, saved) => {
+    await advance(job._id, { stage: 'saving', reuse: 'shared' });
+    return { analysisFields: pickAnalysis(saved), extractMs: 0, analyzeMs: 0, source: 'a saved report' };
+  };
+
+  /** Check the extracted text and run it through the model chain. */
+  const analyzeFresh = async (job, extractionSettled, startedAt) => {
+    if (extractionSettled.status === 'rejected') {
+      console.warn(`[job ${job._id}] text extraction failed:`, extractionSettled.reason?.message);
+      throw FAILURES.unreadable();
+    }
+    const extraction = extractionSettled.value;
+    const extractMs = Date.now() - startedAt;
+
+    const { text, truncated } = capResumeText(extraction.text);
+    if (truncated) console.warn(`[job ${job._id}] resume text exceeded the cap and was cut from the tail`);
+
+    // Refuse documents that are not resumes before paying for a model call.
+    if (!looksLikeResume(text).ok) throw FAILURES.notAResume();
+
+    await advance(job._id, { stage: 'analyzing', 'timings.extractMs': extractMs });
+    const analyzeStartedAt = Date.now();
+    const analysis = await deps.analyze(text);
+    if (!analysis.success) {
+      console.error(`[job ${job._id}] analysis failed:`, analysis.error);
+      // Every model saying "rate limited" is not a fault; say so plainly.
+      throw analysis.reason === 'rate_limited' ? FAILURES.capacity() : FAILURES.analysisUnavailable();
+    }
+    const analyzeMs = Date.now() - analyzeStartedAt;
+
+    await advance(job._id, { stage: 'saving', 'timings.analyzeMs': analyzeMs });
+    return {
+      analysisFields: {
+        ...analysis.data.structured,
+        aiModel: analysis.data.model,
+        textSource: extraction.source,
+        raw: analysis.data.raw || null
+      },
+      extractMs,
+      analyzeMs,
+      source: `${analysis.data.model}, text via ${extraction.source}`
+    };
+  };
+
   const runPipeline = async (job, file) => {
     const startedAt = Date.now();
+
+    // An identical file already analysed under the current prompt, by any
+    // account. The bytes are the same, so the analysis is too: copy it rather
+    // than spend a model call. Only the analysis is copied, never the other
+    // account's record or file link; this account still stores its own file.
+    const saved = job.fileHash
+      ? await ResumeAnalysis.findOne({ fileHash: job.fileHash, analysisVersion: deps.analysisVersion })
+        .sort({ createdAt: -1 }).select(ANALYSIS_FIELDS.join(' ')).lean()
+      : null;
 
     // Store the file and extract its text concurrently. Extraction reads the
     // bytes already in memory, so storage is off the critical path.
     const [uploadSettled, extractionSettled] = await Promise.allSettled([
       deps.uploadFile(file.buffer, file.name || 'resume.pdf'),
-      deps.extractText(file.buffer, file.mime)
+      saved ? null : deps.extractText(file.buffer, file.mime)
     ]);
 
     if (uploadSettled.status === 'rejected') {
@@ -222,29 +298,10 @@ const createAnalysisJobService = (overrides = {}) => {
       throw error;
     }
 
-    if (extractionSettled.status === 'rejected') {
-      console.warn(`[job ${job._id}] text extraction failed:`, extractionSettled.reason?.message);
-      throw FAILURES.unreadable();
-    }
-    const extraction = extractionSettled.value;
-    const extractMs = Date.now() - startedAt;
-
-    const { text, truncated } = capResumeText(extraction.text);
-    if (truncated) console.warn(`[job ${job._id}] resume text exceeded the cap and was cut from the tail`);
-
-    // Refuse documents that are not resumes before paying for a model call.
-    if (!looksLikeResume(text).ok) throw FAILURES.notAResume();
-
-    await advance(job._id, { stage: 'analyzing', 'timings.extractMs': extractMs });
-    const analyzeStartedAt = Date.now();
-    const analysis = await deps.analyze(text);
-    if (!analysis.success) {
-      console.error(`[job ${job._id}] analysis failed:`, analysis.error);
-      throw FAILURES.analysisUnavailable();
-    }
-    const analyzeMs = Date.now() - analyzeStartedAt;
-
-    await advance(job._id, { stage: 'saving', 'timings.analyzeMs': analyzeMs });
+    const outcome = saved
+      ? await reuseSaved(job, saved)
+      : await analyzeFresh(job, extractionSettled, startedAt);
+    const { analysisFields, extractMs, analyzeMs, source } = outcome;
 
     // Written last: nothing reaches history unless every step succeeded.
     const report = await ResumeAnalysis.create({
@@ -252,10 +309,9 @@ const createAnalysisJobService = (overrides = {}) => {
       planId: job.userPlanId,
       jobId: job._id,
       resumeUrl: uploaded.secure_url,
-      ...analysis.data.structured,
-      aiModel: analysis.data.model,
-      textSource: extraction.source,
-      raw: analysis.data.raw || null
+      fileHash: job.fileHash,
+      analysisVersion: deps.analysisVersion,
+      ...analysisFields
     });
 
     const totalMs = Date.now() - startedAt;
@@ -283,8 +339,7 @@ const createAnalysisJobService = (overrides = {}) => {
     await credits.settleCredit(job.userId, job._id);
     await AnalysisJob.updateOne({ _id: job._id }, { $set: { finalized: true } });
     console.log(
-      `[job ${job._id}] succeeded in ${totalMs}ms ` +
-      `(extract ${extractMs}ms via ${extraction.source}, analyze ${analyzeMs}ms via ${analysis.data.model})`
+      `[job ${job._id}] succeeded in ${totalMs}ms (extract ${extractMs}ms, analyze ${analyzeMs}ms, from ${source})`
     );
   };
 
@@ -349,6 +404,36 @@ const createAnalysisJobService = (overrides = {}) => {
     const existing = await AnalysisJob.findOne({ userId, idempotencyKey });
     if (existing) return { job: existing, created: false };
 
+    const fileHash = sha256(file.buffer);
+
+    // This account has already analysed these exact bytes under the current
+    // prompt. Point a finished job at that report: no credit, no model call,
+    // no second copy in history.
+    const own = await ResumeAnalysis.findOne({ userId, fileHash, analysisVersion: deps.analysisVersion })
+      .sort({ createdAt: -1 }).select('_id').lean();
+    if (own) {
+      try {
+        const job = await AnalysisJob.create({
+          userId,
+          idempotencyKey,
+          fileHash,
+          reuse: 'own',
+          status: 'succeeded',
+          stage: 'done',
+          finalized: true,
+          resumeAnalysisId: own._id,
+          file: { name: file.name, mime: file.mime, size: file.size }
+        });
+        console.log(`[job ${job._id}] reused this account's saved report ${own._id}; no credit taken`);
+        return { job, created: true };
+      } catch (error) {
+        if (isDuplicateKey(error)) {
+          return { job: await AnalysisJob.findOne({ userId, idempotencyKey }), created: false };
+        }
+        throw error;
+      }
+    }
+
     if (!accepting) throw new ServiceBusyError(RESTARTING);
     // The check and the increment run with no await between them, so
     // concurrent uploads cannot all pass and buffer more files than allowed.
@@ -358,18 +443,19 @@ const createAnalysisJobService = (overrides = {}) => {
 
     admitting += 1;
     try {
-      return await admit({ userId, idempotencyKey, file });
+      return await admit({ userId, idempotencyKey, file, fileHash });
     } finally {
       admitting -= 1;
     }
   };
 
-  const admit = async ({ userId, idempotencyKey, file }) => {
+  const admit = async ({ userId, idempotencyKey, file, fileHash }) => {
     let job;
     try {
       job = await AnalysisJob.create({
         userId,
         idempotencyKey,
+        fileHash,
         file: { name: file.name, mime: file.mime, size: file.size }
       });
     } catch (error) {

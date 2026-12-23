@@ -1,5 +1,5 @@
 import React from 'react';
-import { skillCount } from '../../../utils/analysisSchema';
+import { skillCount, roleHasAchievements } from '../../../utils/analysisSchema';
 import Card from '../../../components/ui/Card';
 import SectionHeader from '../../../components/ui/SectionHeader';
 import Meter from '../../../components/report/Meter';
@@ -10,7 +10,7 @@ function deriveCategories(analysis) {
   const contactFields = [contact.email, contact.phone, contact.location, contact.linkedin].filter(Boolean);
   const contactScore = Math.min(100, Math.round((contactFields.length / 4) * 100));
   const skillsScore = Math.min(100, Math.round((skillCount(analysis) / 15) * 100));
-  const hasAchievements = work.some((w) => w.achievements?.length > 0);
+  const hasAchievements = work.some(roleHasAchievements);
   const expScore = Math.min(100, Math.min(100, work.length * 25) + (hasAchievements ? 20 : 0));
   const eduScore = Math.min(100, edu.length * 50);
 

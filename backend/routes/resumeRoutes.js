@@ -77,7 +77,9 @@ const serializeJob = (job, report = null) => {
     success: job.status !== 'failed',
     jobId: job._id,
     status: job.status,
-    stage: job.stage
+    stage: job.stage,
+    // 'own' or 'shared' when the report came from a saved one, else null
+    reused: job.reuse || null
   };
 
   if (job.status === 'failed') {
@@ -144,6 +146,15 @@ const createResumeRouter = (jobs = defaultJobs) => {
       });
 
       res.set('Location', `/api/resume/jobs/${job._id}`);
+
+      // A job can be complete on arrival: a retried upload, or a file this
+      // account has analysed before. Answer with the report instead of making
+      // the client poll for something that is already there.
+      if (job.status === 'succeeded') {
+        const found = await jobs.getForUser(job._id, req.user.userId);
+        if (found?.report) return res.status(200).json(serializeJob(found.job, found.report));
+      }
+
       return res.status(202).json(serializeJob(job));
     } catch (error) {
       if (error instanceof CreditError) {

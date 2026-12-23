@@ -79,7 +79,8 @@ Live listings from public job boards, ranked against the skills and experience f
 - **Retries are free** — an idempotency key means one upload is charged once
 - **Failures are refunded** — automatically and exactly once, even after a crash or a deploy
 - **Keeps a history** — every report is saved, so you can compare one draft with the next
-- **Tested against a real database** — 50 backend tests, including credit races and crash recovery
+- **Repeat uploads are instant** — the same file is served from its saved report, free for the same account
+- **Tested against a real database** — 80+ backend tests, including credit races and crash recovery
 
 ## Why ResumeZen?
 
@@ -111,7 +112,7 @@ sequenceDiagram
     participant A as Express API
     participant W as Worker
     participant M as MongoDB
-    participant X as Cloudinary · OCR · OpenRouter
+    participant X as Cloudinary · OCR · Groq
 
     U->>C: Choose a resume
     C->>A: POST /api/resume/analyze-upload (Idempotency-Key)
@@ -203,7 +204,7 @@ flowchart TB
         fb["Firebase Auth"]
         cdn["Cloudinary<br/>resume files"]
         ocr["OCR.space<br/>scans, images"]
-        llm["OpenRouter<br/>model chain"]
+        llm["Groq, then OpenRouter<br/>model chain"]
         boards["Job boards<br/>3 public APIs"]
     end
 
@@ -237,6 +238,9 @@ These are the choices that shaped the analysis pipeline, and why each was made.
 | A slow model holding a request open | Each model call has a wall-clock deadline enforced with an abort signal. A socket-idle timeout alone is defeated by keep-alive bytes. |
 | A model returning valid JSON that is not a report | The reply is validated against a schema. An invalid reply counts as a failed model and the chain moves on. |
 | Too many uploads at once | Bounded concurrency and a bounded queue. Beyond that the upload gets a `503` instead of being buffered in memory. |
+| A free model tier that rations calls | Models are tried in a fixed order, strongest first. A short rate limit is waited out; a long one puts that model on cooldown until the provider's `retry-after`, so it is not asked again in the meantime. |
+| Paying for the same analysis twice | Reports are keyed by the file's SHA-256 and a version derived from the prompts. The same file is served from the saved report: free for the same account, one credit and no model call for another. |
+| Output tokens are the scarce resource | The model returns scores and short findings, never the resume copied back. Lists are capped, JSON is minified, and providers that support it are held to a strict schema. |
 
 **Why an in-process worker instead of a queue service.** The app runs as one
 instance and the uploaded file is held in memory, so a broker would add
@@ -254,7 +258,7 @@ without changing the HTTP contract.
 | Auth | Firebase Authentication (Google, phone) and server-issued JWTs |
 | Files | Cloudinary |
 | Text extraction | `pdf-parse` for the PDF text layer, OCR.space as fallback |
-| Models | OpenRouter, with a configurable fallback chain |
+| Models | Groq (three models, strongest first), with OpenRouter as the backup provider |
 | Tests and CI | `node:test`, GitHub Actions with a MongoDB service, SonarCloud |
 | Hosting | Vercel (frontend), Render (backend) |
 
@@ -328,7 +332,7 @@ curl http://localhost:5000/api/resume/jobs/$JOB_ID -H "x-auth-token: $TOKEN"
 - Node.js 22 (22.3 or newer; later major versions are not supported yet)
 - A MongoDB database (Atlas, or `docker run -d -p 27017:27017 mongo:7`)
 - A [Firebase](https://console.firebase.google.com/) project with Google sign-in enabled
-- Accounts for [Cloudinary](https://cloudinary.com/), [OpenRouter](https://openrouter.ai/) and [OCR.space](https://ocr.space/OCRAPI)
+- Accounts for [Cloudinary](https://cloudinary.com/), [Groq](https://console.groq.com/) (or [OpenRouter](https://openrouter.ai/)) and [OCR.space](https://ocr.space/OCRAPI)
 
 ### Setup
 
@@ -358,17 +362,21 @@ Backend, in `backend/.env`:
 | `JWT_SECRET` | yes | Signs session tokens |
 | `FIREBASE_ADMIN_CREDENTIAL` or `FIREBASE_ADMIN_SDK_PATH` | yes | Service account, as a JSON string or a file path |
 | `CLOUDINARY_CLOUD_NAME`, `CLOUDINARY_API_KEY`, `CLOUDINARY_API_SECRET` | yes | Resume file storage |
-| `OPENROUTER_API_KEY` | yes | Model access |
+| `GROQ_API_KEY` and/or `OPENROUTER_API_KEY` | at least one | Model access. With both, Groq is used first |
 | `OCR_SPACE_API_KEY` | yes | OCR for scans and images |
 | `ALLOWED_ORIGINS` | no | Comma-separated CORS origins |
-| `OPENROUTER_MODEL`, `OPENROUTER_FALLBACK_MODELS` | no | Override the model chain without a deploy |
-| `AI_PER_CALL_TIMEOUT_MS`, `AI_TOTAL_BUDGET_MS` | no | Model deadlines (default 45 s and 120 s) |
+| `GROQ_MODELS`, `GROQ_REASONING_EFFORT` | no | Groq model order, and how much hidden reasoning to allow (default `low`) |
+| `OPENROUTER_MODEL`, `OPENROUTER_FALLBACK_MODELS` | no | Override the backup chain without a deploy |
+| `AI_PER_CALL_TIMEOUT_MS`, `AI_TOTAL_BUDGET_MS`, `AI_MAX_OUTPUT_TOKENS` | no | Model deadlines (default 45 s and 120 s) and the output ceiling (default 3,000) |
 | `ANALYSIS_CONCURRENCY`, `ANALYSIS_MAX_QUEUED` | no | Worker limits (default 2 and 20) |
 | `ADMIN_SEED_SECRET` | no | Enables `POST /api/plans/seed` |
 
-Model ids on OpenRouter are retired from time to time. If analyses start
-failing with `No endpoints found`, pick current ids from
-`https://openrouter.ai/api/v1/models` and set `OPENROUTER_MODEL`.
+Hosted model ids are retired from time to time. If a model starts failing
+with a "not found" error, list what your key can use
+(`GET https://api.groq.com/openai/v1/models`, or
+`https://openrouter.ai/api/v1/models`) and set `GROQ_MODELS` or
+`OPENROUTER_MODEL`. The server log names the model and the provider's reason
+for every failed call.
 
 Frontend, in `frontend/.env`: the Firebase web config
 (`VITE_REACT_APP_FIREBASE_*`) and `VITE_API_URL`. See
@@ -388,11 +396,14 @@ Frontend, in `frontend/.env`: the Firebase web config
 </details>
 
 <details>
-<summary>Cloudinary, OpenRouter, OCR.space</summary>
+<summary>Cloudinary, Groq, OpenRouter, OCR.space</summary>
 
 - **Cloudinary:** copy the cloud name, API key and API secret from the dashboard.
-- **OpenRouter:** create an API key. Free models are rate limited and slow; a
-  small paid model as the first entry in the chain makes analyses much faster.
+- **Groq:** create an API key in the console. The free plan limits each model
+  separately (requests per day and tokens per minute); the Limits page shows
+  your numbers, and the server logs what is left after every call.
+- **OpenRouter:** optional backup. Its free models are slow and throttled, so
+  it is only used when every Groq model is rate limited.
 - **OCR.space:** request a free API key. It is only used for scans and images.
 
 </details>
@@ -418,7 +429,7 @@ conditional updates that a mocked database cannot show:
 - shutdown fails and refunds work that cannot finish in time;
 - the upload and polling contract over HTTP, with a real PDF.
 
-Cloudinary and OpenRouter are replaced with local stand-ins in tests. CI runs
+Cloudinary and the model providers are replaced with local stand-ins in tests. CI runs
 the full suite on every pull request.
 
 ## Deployment
@@ -451,6 +462,9 @@ client accepts both the job response and the older synchronous one.
   needs signed URLs wherever the dashboard opens a PDF.
 - **Plan purchase is simulated.** `POST /api/plans/:planId/purchase` grants the
   plan without taking payment; no payment gateway is integrated.
+- **Free-tier capacity is finite.** When every model is rate limited the
+  upload fails with a clear message and the credit is refunded. The log shows
+  the remaining allowance after each call.
 - **Scores depend on the model.** Server-side scoring makes the arithmetic
   deterministic, but different models can still grade the same resume
   differently. Each report records which model produced it.

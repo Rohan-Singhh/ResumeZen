@@ -1,45 +1,20 @@
 /**
  * AI Analysis Service
  *
- * Uses OpenRouter to analyze resume text and provide insights.
+ * The prompts for resume analysis and job matching, and the loop that runs a
+ * prompt through the configured model chain (services/llmProviders.js) until
+ * one model returns a usable answer.
  */
 
-const axios = require('axios');
-const { buildAnalysisRecord } = require('./analysisSchema');
-
-const OPENROUTER_API_KEY = process.env.OPENROUTER_API_KEY;
-if (!OPENROUTER_API_KEY) {
-  console.error('OpenRouter API key is not set in environment variables');
-}
-
-const OPENROUTER_URL = process.env.OPENROUTER_URL || 'https://openrouter.ai/api/v1/chat/completions';
-
-/**
- * Single source of truth for model selection. Routes and the frontend must not
- * hardcode their own defaults.
- *
- * Both values are overridable from the environment (OPENROUTER_MODEL and
- * OPENROUTER_FALLBACK_MODELS, comma-separated). OpenRouter retires model IDs,
- * free ones especially, and a retired ID answers 404 "no endpoints found" —
- * which took every analysis down when the previous hardcoded chain aged out.
- * Swapping a model must be a config change, not a deploy.
- */
-const parseModelList = (value) =>
-  String(value || '')
-    .split(',')
-    .map(m => m.trim())
-    .filter(Boolean);
-
-const DEFAULT_MODEL = (process.env.OPENROUTER_MODEL || '').trim() || 'google/gemma-4-31b-it:free';
-
-/**
- * Fallback chain, tried in order after the default model. Kept short: each
- * extra model is another full timeout the user may wait through.
- */
-const envFallbacks = parseModelList(process.env.OPENROUTER_FALLBACK_MODELS);
-const FALLBACK_MODELS = envFallbacks.length > 0
-  ? envFallbacks
-  : ['z-ai/glm-5.3:free', 'nvidia/nemotron-3-ultra-550b-a55b:free'];
+const crypto = require('node:crypto');
+const { buildAnalysisRecord, ANALYSIS_RESPONSE_SCHEMA, MAX_LIST_ITEMS } = require('./analysisSchema');
+const {
+  buildTargets,
+  callModel,
+  markUnavailable,
+  availableInMs,
+  readRateLimit
+} = require('./llmProviders');
 
 const positiveInt = (value, fallback) => {
   const n = Number.parseInt(value, 10);
@@ -56,6 +31,13 @@ const AI_TOTAL_BUDGET_MS = positiveInt(process.env.AI_TOTAL_BUDGET_MS, 120000);
 /** Hard deadline for a single model call, in ms. */
 const AI_PER_CALL_TIMEOUT_MS = positiveInt(process.env.AI_PER_CALL_TIMEOUT_MS, 45000);
 
+/**
+ * Ceiling on one analysis reply. A report is under 2,000 tokens; the rest is
+ * headroom for the hidden reasoning some models bill as output, because a
+ * reply cut off mid-JSON is a wasted call.
+ */
+const AI_MAX_OUTPUT_TOKENS = positiveInt(process.env.AI_MAX_OUTPUT_TOKENS, 3000);
+
 /** Job matching is still answered inside one HTTP request the browser abandons at 90s. */
 const SYNC_TOTAL_BUDGET_MS = 60000;
 const SYNC_PER_CALL_TIMEOUT_MS = 20000;
@@ -65,40 +47,20 @@ const SYNC_PER_CALL_TIMEOUT_MS = 20000;
  * cannot drift apart. This must stay in sync with models/ResumeAnalysis.js.
  */
 const RESPONSE_SCHEMA = `{
-  "contactInformation": {
-    "name": "Full name, or NA",
-    "email": "Email, or NA",
-    "phone": "Phone, or NA",
-    "location": "Location, or NA",
-    "linkedin": "LinkedIn URL, or NA"
-  },
-  "summary": "The candidate's professional summary, or NA",
-  "skills": {
-    "technical": ["Technical skills found in the resume"],
-    "soft": ["Soft skills found in the resume"]
-  },
+  "contactInformation": { "name": "Full name, or NA", "email": "or NA", "phone": "or NA", "location": "or NA", "linkedin": "URL, or NA" },
+  "summary": "The candidate's professional summary in one or two sentences, or NA",
+  "skills": { "technical": ["Technical skills found in the resume"], "soft": ["Soft skills found in the resume"] },
   "workExperience": [
-    {
-      "company": "Company name",
-      "position": "Job title",
-      "duration": "e.g. Jan 2022 - Present",
-      "responsibilities": ["What they were responsible for"],
-      "achievements": ["Quantified achievements only"]
-    }
+    { "company": "Company name", "position": "Job title", "duration": "e.g. Jan 2022 - Present", "achievementCount": 0 }
   ],
   "education": [
-    {
-      "institution": "School name",
-      "degree": "e.g. B.Tech",
-      "field": "e.g. Computer Science",
-      "graduationDate": "e.g. 2024"
-    }
+    { "institution": "School name", "degree": "e.g. B.Tech", "field": "e.g. Computer Science", "graduationDate": "e.g. 2024" }
   ],
   "certifications": ["Certification names"],
-  "strengths": ["2-5 genuine strengths, stated plainly"],
+  "strengths": ["Genuine strengths, stated plainly"],
   "recruiterScreening": {
-    "brutalFeedback": ["1-3 direct reasons this resume would be rejected"],
-    "redFlags": ["1-3 major red flags or critical issues"]
+    "brutalFeedback": ["Direct reasons this resume would be rejected"],
+    "redFlags": ["Major red flags or critical issues"]
   },
   "atsOptimization": {
     "score": 0,
@@ -107,7 +69,7 @@ const RESPONSE_SCHEMA = `{
   },
   "technicalDepth": {
     "score": 0,
-    "stackRelevance": "Brief direct assessment of their tech stack",
+    "stackRelevance": "One-sentence assessment of their tech stack",
     "overusedBuzzwords": ["Buzzwords used without supporting evidence"],
     "skillGaps": ["Critical skills missing for their level"]
   },
@@ -117,20 +79,19 @@ const RESPONSE_SCHEMA = `{
     "missingMetrics": ["Areas where impact was claimed with no numbers"],
     "recommendedMetricInjections": ["Concrete bullet rewrites, e.g. 'Instead of X, say Y'"]
   },
-  "rubric": {
-    "keywordAlignment": 0,
-    "clarity": 0,
-    "riskSignals": 0
-  }
+  "rubric": { "keywordAlignment": 0, "clarity": 0, "riskSignals": 0 }
 }`;
 
 /**
  * System prompt. Defines behaviour and calibration only — the schema lives in
  * the user prompt so there is exactly one description of the output shape.
- * @param {string} model - Model identifier
+ *
+ * The text is identical for every model and every request. Providers that
+ * cache prompts match on an unchanged prefix, so nothing request-specific may
+ * be added here.
  * @returns {string} - System prompt
  */
-const getSystemPrompt = (model) => {
+const getSystemPrompt = () => {
   const base = `You are a resume screening engine. You emulate a senior technical recruiter and hiring manager at a top-tier engineering org. Your output is consumed by software, not read by a human directly.
 
 1. Output contract (non-negotiable)
@@ -174,14 +135,9 @@ No motivational filler, no compliments as cushioning, no emoji, no exclamation m
 Do not grade on effort or sympathy. Do not reward length. Do not penalize a candidate for lacking experience the target role does not require.
 If the resume is genuinely strong, say so and score it high. Populate strengths honestly rather than leaving it empty.`;
 
-  // A few providers need the "JSON only" instruction restated to behave.
-  if (model && /llama|mistral|gemini|gemma|glm|nemotron|gpt|claude|deepseek|qwen/i.test(model)) {
-    return `${base}
+  return `${base}
 
 Return only the JSON object. No markdown formatting, no explanation, no text outside the JSON structure. The output must be directly parseable by JSON.parse().`;
-  }
-
-  return base;
 };
 
 /**
@@ -196,7 +152,10 @@ ${RESPONSE_SCHEMA}
 
 Rules:
 - Extraction fields (contactInformation, summary, skills, workExperience, education, certifications) must reflect what is actually written in the resume. Do not invent entries. Use "NA" or [] when absent.
+- workExperience.achievementCount is the number of bullets for that role that state a measurable result. Do not copy the bullets themselves.
 - Audit fields are your assessment. Penalize vague statements without metrics, buzzword padding, and shallow full-stack claims. Reward quantified achievements and ownership of scale or production systems.
+- Be brief. List skills and certifications in full. Every other list holds at most ${MAX_LIST_ITEMS} items, the most important first, and each item is one sentence of at most 25 words.
+- Output minified JSON: no indentation, no line breaks, no spaces between tokens.
 
 Return ONLY valid JSON with no other text.
 
@@ -205,87 +164,9 @@ ${resumeText}`;
 };
 
 /**
- * Strip markdown fences and isolate the JSON object from a model response.
- * @param {string} text - Raw model output
- * @returns {Object} - Parsed JSON
- */
-const parseModelJson = (text) => {
-  const cleaned = text
-    .replace(/```(?:json|javascript|js)?\s*/gi, '')
-    .replace(/```\s*$/g, '')
-    .trim();
-
-  try {
-    return JSON.parse(cleaned);
-  } catch (err) {
-    // Some models still wrap the object in a sentence. Fall back to the
-    // outermost brace pair before giving up.
-    const start = cleaned.indexOf('{');
-    const end = cleaned.lastIndexOf('}');
-    if (start !== -1 && end > start) {
-      return JSON.parse(cleaned.slice(start, end + 1));
-    }
-    throw err;
-  }
-};
-
-/**
- * Call OpenRouter once and return the parsed JSON payload.
- * @param {Object} params - Request parameters
- * @returns {Promise<Object>} - Parsed model output
- */
-const callOpenRouter = async ({ model, systemPrompt, userPrompt, maxTokens, temperature, timeout }) => {
-  const response = await axios.post(
-    OPENROUTER_URL,
-    {
-      model,
-      messages: [
-        { role: 'system', content: systemPrompt },
-        { role: 'user', content: userPrompt }
-      ],
-      temperature,
-      max_tokens: maxTokens
-    },
-    {
-      headers: {
-        'Authorization': `Bearer ${OPENROUTER_API_KEY}`,
-        'Content-Type': 'application/json',
-        'HTTP-Referer': 'https://resumezen.com',
-        'X-Title': 'ResumeZen'
-      },
-      // axios' `timeout` only fires when the socket goes idle. OpenRouter
-      // keeps the connection warm with keep-alive bytes while a slow model
-      // generates, so a "20s" call was observed running past 60s. The abort
-      // signal is a wall-clock deadline that cannot be kept alive.
-      timeout,
-      signal: AbortSignal.timeout(timeout)
-    }
-  );
-
-  const content = response?.data?.choices?.[0]?.message?.content;
-  if (!content) {
-    throw new Error('OpenRouter returned no message content');
-  }
-
-  return { parsed: parseModelJson(content), raw: content };
-};
-
-/**
- * Build the ordered model queue for a request.
- * @param {string} requested - Caller-supplied model, if any
- * @param {boolean} useFallbacks - Whether to append the fallback chain
- * @returns {string[]} - Models to try, in order
- */
-const buildModelQueue = (requested, useFallbacks = true) => {
-  const initial = requested || DEFAULT_MODEL;
-  if (!useFallbacks) return [initial];
-  return [initial, ...FALLBACK_MODELS.filter(m => m !== initial)];
-};
-
-/**
- * One log line for a failed model call. OpenRouter puts the actual reason in
- * the response body ("No endpoints found for <model>", data-policy blocks,
- * rate limits); axios' own message is only "Request failed with status code N".
+ * One log line for a failed model call. Providers put the actual reason in the
+ * response body ("No endpoints found for <model>", rate limits, policy
+ * blocks); axios' own message is only "Request failed with status code N".
  *
  * @param {Error} error - The failure
  * @param {number} timeout - The deadline the call was given, in ms
@@ -300,58 +181,130 @@ const describeFailure = (error, timeout) => {
   return `${status}${error.message}${upstream ? ` - ${upstream}` : ''}`;
 };
 
+/** One log line for what a successful call cost and what allowance is left. */
+const describeUsage = (usage, rateLimit) => {
+  const parts = [];
+  if (usage) {
+    parts.push(`tokens in ${usage.prompt_tokens ?? '?'} out ${usage.completion_tokens ?? '?'}`);
+    const reasoning = usage.completion_tokens_details?.reasoning_tokens;
+    if (reasoning !== undefined) parts.push(`reasoning ${reasoning}`);
+    const cached = usage.prompt_tokens_details?.cached_tokens;
+    if (cached !== undefined) parts.push(`cached ${cached}`);
+  }
+  if (rateLimit?.remainingRequests !== null && rateLimit?.remainingRequests !== undefined) {
+    parts.push(`left: ${rateLimit.remainingRequests} requests, ${rateLimit.remainingTokens ?? '?'} tokens/min`);
+  }
+  return parts.length > 0 ? ` (${parts.join(', ')})` : '';
+};
+
 /**
- * Run a prompt through the model queue until one returns parseable JSON.
+ * A rate limit that clears within this long is waited out on the same model.
+ * Per-minute token limits reset in seconds, and analysis runs in a background
+ * job, so a short pause beats dropping to a weaker model.
+ */
+const SHORT_WAIT_MS = 15000;
+
+const defaultSleep = (ms) => new Promise((resolve) => { setTimeout(resolve, ms); });
+
+/** 429 is a rate limit; 413 is how a provider refuses a request too big for the per-minute allowance. */
+const isRateLimit = (error) => [429, 413].includes(error.response?.status);
+
+/**
+ * Run a prompt through the model chain until one model returns usable JSON.
+ *
  * A model that errors, returns unparseable output, or returns JSON that fails
- * `validate` is treated the same way: move on to the next one. Stops early once the time budget is exhausted so
- * the client does not disconnect while the server is still retrying.
+ * `validate` is passed over for the next one. A model that is rate limited is
+ * either waited for (short limits) or put on cooldown and skipped, on this
+ * request and on later ones, until the provider says it is available again.
  *
  * @param {Object} params - Request parameters
- * @returns {Promise<Object>} - { success, data?, model?, error? }
+ * @returns {Promise<Object>} - { success, data?, raw?, model?, provider?, error?, reason? }
  */
 const runWithFallbacks = async ({
-  models, systemPrompt, userPrompt, maxTokens, temperature, label, validate,
+  systemPrompt, userPrompt, maxTokens, temperature, label, validate, responseSchema,
+  targets = buildTargets(),
   totalBudgetMs = AI_TOTAL_BUDGET_MS,
   perCallTimeoutMs = AI_PER_CALL_TIMEOUT_MS,
-  call = callOpenRouter
+  call = callModel,
+  sleep = defaultSleep
 }) => {
+  if (targets.length === 0) {
+    return { success: false, error: 'No AI provider is configured', reason: 'not_configured' };
+  }
+
   const deadline = Date.now() + totalBudgetMs;
   let lastError = null;
+  let rateLimited = 0;
 
-  for (const model of models) {
-    const remaining = deadline - Date.now();
-    if (remaining < 3000) {
+  /** Try one model, waiting out one short rate limit. Returns a result, or null to move on. */
+  const attempt = async (target) => {
+    for (let tries = 0; tries < 2; tries += 1) {
+      const remaining = deadline - Date.now();
+      const timeout = Math.min(perCallTimeoutMs, remaining);
+      const startedAt = Date.now();
+      try {
+        const { parsed, raw, usage, rateLimit } = await call(target, {
+          systemPrompt, userPrompt, maxTokens, temperature, timeout, responseSchema
+        });
+
+        // Throws on an unusable reply, which sends us to the next model exactly
+        // like a network failure would.
+        const data = validate ? validate(parsed) : parsed;
+
+        console.log(`[${label}] Success with ${target.id} in ${Date.now() - startedAt}ms${describeUsage(usage, rateLimit)}`);
+        return { success: true, data, raw, model: target.model, provider: target.provider.name };
+      } catch (error) {
+        lastError = error;
+        console.error(`[${label}] ${target.id} failed after ${Date.now() - startedAt}ms: ${describeFailure(error, timeout)}`);
+        if (!isRateLimit(error)) return null;
+
+        const retryAfterMs = readRateLimit(error.response.headers).retryAfterMs;
+        const canWait = tries === 0
+          && retryAfterMs !== null
+          && retryAfterMs <= SHORT_WAIT_MS
+          && deadline - Date.now() > retryAfterMs + 5000;
+        if (canWait) {
+          console.log(`[${label}] ${target.id} is rate limited for ${retryAfterMs}ms; waiting`);
+          await sleep(retryAfterMs + 250);
+          continue;
+        }
+
+        rateLimited += 1;
+        // A 413 is about this request's size, not the model's availability.
+        if (error.response.status === 429) {
+          const cooldown = markUnavailable(target.id, retryAfterMs);
+          console.warn(`[${label}] ${target.id} is on cooldown for ${Math.round(cooldown / 1000)}s`);
+        }
+        return null;
+      }
+    }
+    return null;
+  };
+
+  for (const target of targets) {
+    if (deadline - Date.now() < 3000) {
       console.warn(`[${label}] Time budget exhausted, skipping remaining models`);
       break;
     }
 
-    const startedAt = Date.now();
-    const timeout = Math.min(perCallTimeoutMs, remaining);
-    try {
-      const { parsed, raw } = await call({
-        model,
-        systemPrompt,
-        userPrompt,
-        maxTokens,
-        temperature,
-        timeout
-      });
-
-      // Throws on an unusable reply, which sends us to the next model exactly
-      // like a network failure would.
-      const data = validate ? validate(parsed) : parsed;
-
-      console.log(`[${label}] Success with model ${model} in ${Date.now() - startedAt}ms`);
-      return { success: true, data, raw, model };
-    } catch (error) {
-      console.error(`[${label}] Model ${model} failed after ${Date.now() - startedAt}ms: ${describeFailure(error, timeout)}`);
-      lastError = error;
+    const cooldownLeft = availableInMs(target.id);
+    if (cooldownLeft > 0) {
+      rateLimited += 1;
+      console.log(`[${label}] Skipping ${target.id}: rate limited for another ${Math.round(cooldownLeft / 1000)}s`);
+      continue;
     }
+
+    const result = await attempt(target);
+    if (result) return result;
   }
 
+  // Every model said "not now" rather than failing: that is capacity, and the
+  // caller can tell the user to come back later instead of "something broke".
+  const outOfCapacity = rateLimited === targets.length;
   return {
     success: false,
-    error: lastError ? lastError.message : 'All models failed'
+    error: lastError ? lastError.message : 'All models are rate limited',
+    reason: outOfCapacity ? 'rate_limited' : 'failed'
   };
 };
 
@@ -361,29 +314,22 @@ const runWithFallbacks = async ({
  * @returns {Promise<Object>} - AI analysis results
  */
 const analyzeResume = async (resumeText) => {
-  if (!OPENROUTER_API_KEY) {
-    return { success: false, error: 'OpenRouter API key is not configured' };
-  }
-
   // The model chain and both prompts are owned by the server. They used to be
   // overridable per request, which let any signed-in user point a credit at an
   // arbitrarily expensive model.
-  const models = buildModelQueue();
-  const systemPrompt = getSystemPrompt(models[0]);
-  const userPrompt = getAnalysisPrompt(resumeText);
-
   const result = await runWithFallbacks({
-    models,
-    systemPrompt,
-    userPrompt,
-    maxTokens: 4000,
+    systemPrompt: getSystemPrompt(),
+    userPrompt: getAnalysisPrompt(resumeText),
+    maxTokens: AI_MAX_OUTPUT_TOKENS,
     temperature: 0, // Deterministic output
     label: 'analyzeResume',
-    validate: buildAnalysisRecord
+    validate: buildAnalysisRecord,
+    // Providers that support it are made to follow the schema exactly.
+    responseSchema: ANALYSIS_RESPONSE_SCHEMA
   });
 
   if (!result.success) {
-    return { success: false, error: result.error };
+    return { success: false, error: result.error, reason: result.reason };
   }
 
   return {
@@ -397,16 +343,12 @@ const analyzeResume = async (resumeText) => {
 };
 
 /**
- * Match user profile with jobs using OpenRouter AI.
+ * Match user profile with jobs using the model chain.
  * @param {Object} userProfile - User's skills, experience, and preferences
  * @param {Array} jobsList - List of jobs fetched from the API
- * @param {Object} options - Additional options
  * @returns {Promise<Object>} - Ranked and structured jobs list
  */
-const matchJobsWithAI = async (userProfile, jobsList, options = {}) => {
-  if (!OPENROUTER_API_KEY) {
-    return { success: false, error: 'OpenRouter API key is not configured' };
-  }
+const matchJobsWithAI = async (userProfile, jobsList) => {
 
   const systemPrompt = `You are an AI Job Assistant.
 Rank the supplied jobs against the user's profile: skill match, experience match, location and remote preference, and overall relevance.
@@ -436,7 +378,6 @@ ${JSON.stringify(jobsList)}
 Analyze the Available Jobs against the User Profile and return the JSON array of top matches.`;
 
   const result = await runWithFallbacks({
-    models: buildModelQueue(options.model, options.useFallbacks !== false),
     systemPrompt,
     userPrompt,
     maxTokens: 2000,
@@ -461,13 +402,24 @@ Analyze the Available Jobs against the User Profile and return the JSON array of
   };
 };
 
+/**
+ * Identifies the prompt and output shape a report was produced with. Saved
+ * reports are only reused for the same version, so changing either prompt
+ * retires the old ones automatically; nobody has to remember to bump a number.
+ */
+const ANALYSIS_VERSION = crypto
+  .createHash('sha256')
+  .update(getSystemPrompt())
+  .update(getAnalysisPrompt(''))
+  .digest('hex')
+  .slice(0, 12);
+
 module.exports = {
+  ANALYSIS_VERSION,
   analyzeResume,
   matchJobsWithAI,
   getSystemPrompt,
   getAnalysisPrompt,
   runWithFallbacks,
-  buildModelQueue,
-  callOpenRouter,
-  DEFAULT_MODEL
+  SHORT_WAIT_MS
 };

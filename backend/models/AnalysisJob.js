@@ -28,6 +28,14 @@ const AnalysisJobSchema = new mongoose.Schema({
   // heartbeat has gone quiet belonged to a process that died.
   heartbeatAt: { type: Date, default: Date.now },
 
+  // SHA-256 of the uploaded bytes: the key for reusing a saved report.
+  fileHash: { type: String, default: null },
+
+  // Set when the report came from a saved one instead of a model call:
+  // 'own' = this account analysed the same file before (no credit taken),
+  // 'shared' = another account did (credit taken, analysis copied).
+  reuse: { type: String, enum: ['own', 'shared', null], default: null },
+
   // The plan the credit came from. Null until a credit has been reserved.
   userPlanId: { type: mongoose.Schema.Types.ObjectId, ref: 'UserPlan', default: null },
 
