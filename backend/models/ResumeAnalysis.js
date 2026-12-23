@@ -120,6 +120,9 @@ const ResumeAnalysisSchema = new mongoose.Schema({
   // Which model in the fallback chain produced this report
   aiModel: { type: String, default: null },
 
+  // 'pdf-text' when read from the PDF's own text layer, 'ocr' otherwise
+  textSource: { type: String, enum: ['pdf-text', 'ocr', null], default: null },
+
   // ─── Legacy (read-only; written by pre-migration records) ─
   analysis: {
     type: {

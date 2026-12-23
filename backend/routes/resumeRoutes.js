@@ -15,18 +15,12 @@ const router = express.Router();
 const fileUpload = require('express-fileupload');
 const { extractResumeTextFromBuffer, analyzeExtraction } = require('../services/resumeParserService');
 const { uploadPdfFromBuffer } = require('../services/uploadService');
+const { sniffFileType } = require('../services/fileType');
 const authMiddleware = require('../middleware/authMiddleware');
 const UserPlan = require('../models/UserPlan');
 const ResumeAnalysis = require('../models/ResumeAnalysis');
 
 const MAX_UPLOAD_BYTES = 5 * 1024 * 1024; // 5MB
-
-const VALID_MIME_TYPES = [
-  'application/pdf',
-  'image/png',
-  'image/jpeg',
-  'image/jpg'
-];
 
 // Middleware for handling file uploads
 router.use(fileUpload({
@@ -52,7 +46,9 @@ router.post('/analyze-upload', authMiddleware, async (req, res) => {
     const file = req.files.resume;
     const userId = req.user.userId;
 
-    if (!VALID_MIME_TYPES.includes(file.mimetype)) {
+    // Decide what the file is from its bytes; file.mimetype is client-supplied.
+    const fileType = sniffFileType(file.data);
+    if (!fileType) {
       return res.status(400).json({
         success: false,
         message: 'Only PDF and image files (PNG, JPG) are allowed'
@@ -120,12 +116,11 @@ router.post('/analyze-upload', authMiddleware, async (req, res) => {
     const options = { userId, planId: userPlan._id };
     const startedAt = Date.now();
 
-    // 2. Upload to Cloudinary and OCR the buffer concurrently.
-    // OCR no longer needs the Cloudinary URL — it reads the bytes we already
-    // hold — so the upload is off the critical path.
+    // 2. Upload to Cloudinary and extract the text concurrently. Extraction
+    // reads the bytes we already hold, so the upload is off the critical path.
     const [uploadSettled, extractionSettled] = await Promise.allSettled([
       uploadPdfFromBuffer(file.data, file.name || 'resume.pdf'),
-      extractResumeTextFromBuffer(file.data, file.mimetype, options)
+      extractResumeTextFromBuffer(file.data, fileType.mime)
     ]);
 
     if (uploadSettled.status === 'rejected') {
@@ -138,7 +133,7 @@ router.post('/analyze-upload', authMiddleware, async (req, res) => {
       const reason = extractionSettled.status === 'rejected'
         ? extractionSettled.reason?.message
         : extractionSettled.value.error;
-      await refund('OCR failed');
+      await refund('text extraction failed');
       return res.status(422).json({
         success: false,
         message: 'Failed to read text from your resume',

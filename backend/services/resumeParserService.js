@@ -4,62 +4,24 @@
  * Handles resume parsing and OCR text extraction
  */
 
-const { extractTextFromBuffer } = require('./ocrService');
+const { extractResumeText } = require('./textExtractionService');
 const { analyzeResume } = require('./aiAnalysisService');
 const ResumeAnalysis = require('../models/ResumeAnalysis');
 const { capResumeText } = require('./resumeText');
 
 /**
- * Build the statistics block the frontend shows alongside extracted text.
- * @param {Object} ocrResult - Result from the OCR service
- * @returns {Object} - Extraction payload
- */
-const buildExtractionPayload = (ocrResult) => {
-  const text = ocrResult.text;
-  const lines = text.split('\n').filter(line => line.trim().length > 0);
-  const avgLineLength = lines.length > 0
-    ? lines.reduce((sum, line) => sum + line.length, 0) / lines.length
-    : 0;
-
-  return {
-    extractedText: text,
-    statistics: {
-      wordCount: text.split(/\s+/).filter(Boolean).length,
-      characterCount: text.length,
-      alphanumericCount: (text.match(/[a-zA-Z0-9]/g) || []).length,
-      lineCount: lines.length,
-      avgLineLength: Math.round(avgLineLength * 100) / 100,
-      processingTimeInMs: ocrResult.metadata?.processingTimeInMs || 0
-    },
-    metadata: ocrResult.metadata || {}
-  };
-};
-
-/**
- * Normalize caller options into OCR service options.
- * @param {Object} options - Caller options
- * @returns {Object} - OCR options
- */
-const toOcrOptions = (options = {}) => ({
-  language: options.language || 'eng',
-  scale: options.scale !== false,
-  isTable: options.isTable === true,
-  OCREngine: options.ocrEngine || options.engine || 2
-});
-
-/**
  * Extract text from a resume already held in memory.
  * @param {Buffer} buffer - File contents
- * @param {string} mimeType - File MIME type
- * @param {Object} options - OCR options
- * @returns {Promise<Object>} Extracted text and parsed content
+ * @param {string} mimeType - Detected MIME type
+ * @returns {Promise<Object>} Extracted text, and where it came from
  */
-const extractResumeTextFromBuffer = async (buffer, mimeType, options = {}) => {
+const extractResumeTextFromBuffer = async (buffer, mimeType) => {
   try {
-    const ocrResult = await extractTextFromBuffer(buffer, mimeType, toOcrOptions(options));
-    return { success: true, data: buildExtractionPayload(ocrResult) };
+    const { text, source, durationMs } = await extractResumeText(buffer, mimeType);
+    console.log(`[extract] ${source} in ${durationMs}ms, ${text.length} chars`);
+    return { success: true, data: { extractedText: text, source } };
   } catch (error) {
-    console.error('Resume OCR extraction error:', error.message);
+    console.error('Resume text extraction error:', error.message);
     return { success: false, error: error.message };
   }
 };
@@ -155,6 +117,7 @@ const analyzeExtraction = async (extraction, options = {}) => {
         resumeUrl: pdfUrl,
         ...record,
         aiModel: analysis.data.model,
+        textSource: extraction.data.source,
         raw: analysis.data.raw || null
       });
     }
@@ -169,7 +132,6 @@ const analyzeExtraction = async (extraction, options = {}) => {
       return {
         success: true,
         data: {
-          extraction: extraction.data,
           analysis: { structured: record, model: analysis.data.model },
           resumeAnalysisId: savedAnalysis ? savedAnalysis._id : null,
           warning: null
@@ -180,7 +142,6 @@ const analyzeExtraction = async (extraction, options = {}) => {
     return {
       success: false,
       error: 'Failed to process resume',
-      data: { extraction: extraction.data },
       status: 422
     };
   } catch (error) {
