@@ -6,6 +6,7 @@
  * one model returns a usable answer.
  */
 
+const crypto = require('node:crypto');
 const { buildAnalysisRecord, ANALYSIS_RESPONSE_SCHEMA, MAX_LIST_ITEMS } = require('./analysisSchema');
 const {
   buildTargets,
@@ -401,7 +402,20 @@ Analyze the Available Jobs against the User Profile and return the JSON array of
   };
 };
 
+/**
+ * Identifies the prompt and output shape a report was produced with. Saved
+ * reports are only reused for the same version, so changing either prompt
+ * retires the old ones automatically; nobody has to remember to bump a number.
+ */
+const ANALYSIS_VERSION = crypto
+  .createHash('sha256')
+  .update(getSystemPrompt())
+  .update(getAnalysisPrompt(''))
+  .digest('hex')
+  .slice(0, 12);
+
 module.exports = {
+  ANALYSIS_VERSION,
   analyzeResume,
   matchJobsWithAI,
   getSystemPrompt,

@@ -41,7 +41,14 @@ const report = () => buildAnalysisRecord({
   impactAndOwnership: { score: 60 }
 });
 
-const file = { buffer: Buffer.from('%PDF-1.4 fake'), name: 'cv.pdf', mime: 'application/pdf', size: 13 };
+// Each test gets its own bytes: an identical file is, by design, served from
+// the report saved for it, which would couple unrelated tests together.
+let fileSeq = 0;
+const newFile = () => {
+  const buffer = Buffer.from(`%PDF-1.4 fake ${++fileSeq}`);
+  return { buffer, name: 'cv.pdf', mime: 'application/pdf', size: buffer.length };
+};
+let file = newFile();
 
 /** A service wired to fakes for everything outside the database. */
 const makeService = (overrides = {}) => {
@@ -89,7 +96,7 @@ suite('analysis jobs', () => {
     };
   });
 
-  test.beforeEach(() => { userId = new mongoose.Types.ObjectId(); });
+  test.beforeEach(() => { userId = new mongoose.Types.ObjectId(); file = newFile(); });
 
   test.after(async () => {
     for (const service of services) await service.shutdown(0);
@@ -455,6 +462,105 @@ suite('analysis jobs', () => {
     assert.equal(await ResumeAnalysis.countDocuments({ userId }), 0, 'the worker did not write a report afterwards');
     assert.equal(await AnalysisJob.countDocuments({ userId }), 0);
     assert.ok(calls.deleted.includes('resumes/1'));
+  });
+
+  test('the same file from the same account is free and reuses the saved report', async () => {
+    const plan = await givePlan(1);
+    const { service, calls } = tracked(makeService());
+
+    const first = await service.submit({ userId, idempotencyKey: 'key-own-1', file });
+    await service.idle();
+    assert.equal(await creditsLeft(plan), 0, 'the first analysis used the only credit');
+
+    const second = await service.submit({ userId, idempotencyKey: 'key-own-2', file });
+    assert.equal(second.job.status, 'succeeded', 'complete on arrival');
+    assert.equal(second.job.reuse, 'own');
+
+    const original = await service.getForUser(first.job._id, userId);
+    const repeat = await service.getForUser(second.job._id, userId);
+    assert.equal(String(repeat.report._id), String(original.report._id), 'the same report, not a copy');
+    assert.equal(calls.analyze, 1, 'the model ran once');
+    assert.equal(calls.upload, 1, 'the file was stored once');
+    assert.equal(await creditsLeft(plan), 0, 'no credit taken, and none was needed');
+    assert.equal(await pending(plan), 0);
+    assert.equal(await ResumeAnalysis.countDocuments({ userId }), 1, 'history has one entry');
+  });
+
+  test('the same file from another account costs a credit and reuses only the analysis', async () => {
+    const { service, calls } = tracked(makeService());
+    const alice = userId;
+    await givePlan(1);
+    const a = await service.submit({ userId: alice, idempotencyKey: 'key-shared-a', file });
+    await service.idle();
+
+    userId = new mongoose.Types.ObjectId();
+    const bob = userId;
+    const bobPlan = await givePlan(2);
+    const b = await service.submit({ userId: bob, idempotencyKey: 'key-shared-b', file });
+    assert.equal(b.job.status, 'queued', 'a normal, charged job');
+    await service.idle();
+
+    const aliceReport = (await service.getForUser(a.job._id, alice)).report;
+    const { job: bobJob, report: bobReport } = await service.getForUser(b.job._id, bob);
+    assert.equal(bobJob.status, 'succeeded');
+    assert.equal(bobJob.reuse, 'shared');
+    assert.equal(calls.analyze, 1, 'the model did not run again');
+    assert.equal(await creditsLeft(bobPlan), 1, 'one credit taken');
+
+    // The analysis is the same...
+    assert.equal(bobReport.overallScore, aliceReport.overallScore);
+    assert.deepEqual(bobReport.atsOptimization, aliceReport.atsOptimization);
+    assert.equal(bobReport.aiModel, aliceReport.aiModel);
+    // ...but the record is Bob's own, and nothing of Alice's account is in it.
+    assert.notEqual(String(bobReport._id), String(aliceReport._id));
+    assert.equal(String(bobReport.userId), String(bob));
+    assert.equal(String(bobReport.planId), String(bobPlan._id));
+    assert.equal(String(bobReport.jobId), String(b.job._id));
+    assert.notEqual(bobReport.resumeUrl, aliceReport.resumeUrl, "Bob's report links Bob's own stored file");
+    assert.equal(calls.upload, 2);
+    assert.equal(await service.getForUser(a.job._id, bob), null, "Alice's job stays invisible to Bob");
+  });
+
+  test('a saved report is not reused after the prompt changes', async () => {
+    await givePlan(2);
+    const v1 = tracked(makeService({ analysisVersion: 'prompt-v1' }));
+    await v1.service.submit({ userId, idempotencyKey: 'key-version-1', file });
+    await v1.service.idle();
+
+    const v2 = tracked(makeService({ analysisVersion: 'prompt-v2' }));
+    const second = await v2.service.submit({ userId, idempotencyKey: 'key-version-2', file });
+    assert.equal(second.job.status, 'queued');
+    await v2.service.idle();
+
+    assert.equal(v2.calls.analyze, 1, 'analysed again under the new prompt');
+    assert.equal((await v2.service.getForUser(second.job._id, userId)).job.reuse, null);
+    assert.equal(await ResumeAnalysis.countDocuments({ userId }), 2);
+  });
+
+  test('a different file is never served from a saved report', async () => {
+    await givePlan(2);
+    const { service, calls } = tracked(makeService());
+    await service.submit({ userId, idempotencyKey: 'key-diff-1', file });
+    await service.idle();
+    await service.submit({ userId, idempotencyKey: 'key-diff-2', file: newFile() });
+    await service.idle();
+    assert.equal(calls.analyze, 2);
+  });
+
+  test('running out of model capacity is reported as that, and refunded', async () => {
+    const plan = await givePlan(1);
+    const { service } = tracked(makeService({
+      analyze: async () => ({ success: false, error: 'Request failed with status code 429', reason: 'rate_limited' })
+    }));
+    const { job } = await service.submit({ userId, idempotencyKey: 'key-capacity-1', file });
+    await service.idle();
+
+    const { job: done } = await service.getForUser(job._id, userId);
+    assert.equal(done.status, 'failed');
+    assert.equal(done.error.code, 'CAPACITY');
+    assert.match(done.error.message, /capacity is used up/);
+    assert.equal(done.error.httpStatus, 503);
+    assert.equal(await creditsLeft(plan), 1);
   });
 
   test('shutdown fails and refunds a job that cannot finish in time', async () => {

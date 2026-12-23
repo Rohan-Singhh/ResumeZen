@@ -25,7 +25,11 @@ const upstream = http.createServer((req, res) => {
   res.end(JSON.stringify({ choices: [{ message: { content: JSON.stringify(modelReply) } }] }));
 });
 
-const pdf = fs.readFileSync(path.join(__dirname, 'fixtures', 'text-resume.pdf'));
+const basePdf = fs.readFileSync(path.join(__dirname, 'fixtures', 'text-resume.pdf'));
+// A trailing comment changes the bytes (and so the hash) without changing the
+// document, for tests that must not be served from a saved report.
+const variant = (tag) => Buffer.concat([basePdf, Buffer.from(`\n%${tag}\n`)]);
+const pdf = basePdf;
 const goodReply = {
   contactInformation: { name: 'Asha Rao', email: 'asha.rao@example.com' },
   skills: { technical: ['Go', 'Kafka'] },
@@ -157,18 +161,35 @@ suite('resume routes', () => {
   test('retrying with the same Idempotency-Key does not charge again', async () => {
     const before = await credits();
     const again = await upload(pdf, { key: 'http-success-0001' });
-    assert.equal(again.status, 202);
+    assert.equal(again.status, 200, 'the finished job is returned with its report');
     const body = await again.json();
     assert.equal(body.status, 'succeeded');
+    assert.equal(body.data.analysis.structured.overallScore, 81);
     assert.equal(modelCalls, 0);
     assert.equal(await credits(), before);
+  });
+
+  test('uploading the same file again returns the saved report at once, free', async () => {
+    const before = await credits();
+    const res = await upload(pdf, { key: 'http-repeat-0001' });
+    assert.equal(res.status, 200, 'complete on arrival, no polling needed');
+    const body = await res.json();
+
+    assert.equal(body.status, 'succeeded');
+    assert.equal(body.reused, 'own');
+    assert.equal(body.data.analysis.structured.overallScore, 81);
+    assert.equal(modelCalls, 0);
+    assert.equal(await credits(), before);
+
+    const history = await (await fetch(`${base}/api/resume/history`, { headers: { 'x-auth-token': token } })).json();
+    assert.equal(history.data.length, 1);
   });
 
   test('a model that never returns a usable report fails the job and refunds', async () => {
     modelReply = { error: 'rate limited' };
     const before = await credits();
 
-    const accepted = await (await upload(pdf, { key: 'http-badmodel-0001' })).json();
+    const accepted = await (await upload(variant('badmodel'), { key: 'http-badmodel-0001' })).json();
     const { body } = await poll(accepted.jobId);
 
     assert.equal(body.status, 'failed');
@@ -179,7 +200,7 @@ suite('resume routes', () => {
   });
 
   test("another user cannot read someone else's job", async () => {
-    const accepted = await (await upload(pdf, { key: 'http-private-0001' })).json();
+    const accepted = await (await upload(variant('private'), { key: 'http-private-0001' })).json();
     await poll(accepted.jobId);
     const stranger = jwt.sign({ userId: String(new mongoose.Types.ObjectId()) }, process.env.JWT_SECRET);
 
@@ -189,7 +210,7 @@ suite('resume routes', () => {
 
   test('out of credits is a 403 and leaves no job behind', async () => {
     await UserPlan.updateOne({ _id: plan._id }, { creditsLeft: 0 });
-    const res = await upload(pdf, { key: 'http-nocredit-0001' });
+    const res = await upload(variant('nocredit'), { key: 'http-nocredit-0001' });
     assert.equal(res.status, 403);
     assert.equal((await res.json()).code, 'NO_CREDITS');
   });
