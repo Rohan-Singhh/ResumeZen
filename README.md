@@ -237,7 +237,7 @@ These are the choices that shaped the analysis pipeline, and why each was made.
 | A deploy landing mid-analysis | Workers heartbeat. On `SIGTERM` running jobs get a grace period, then are failed and refunded. Jobs whose heartbeat stops are recovered by the reaper. |
 | A slow model holding a request open | Each model call has a wall-clock deadline enforced with an abort signal. A socket-idle timeout alone is defeated by keep-alive bytes. |
 | A model returning valid JSON that is not a report | The reply is validated against a schema. An invalid reply counts as a failed model and the chain moves on. |
-| File storage being slow or down | Storing the file runs alongside the analysis, is retried once on a fresh connection, and cannot fail the job. If it gives up, the report is saved without the link to the file. |
+| File storage being slow or down | The report is saved and shown as soon as the analysis is done. The file is stored alongside, retried up to three times, and its link is attached when it lands; until then the report shows "saving". If storing gives up, uploading the same file again attaches it, free. |
 | Too many uploads at once | Bounded concurrency and a bounded queue. Beyond that the upload gets a `503` instead of being buffered in memory. |
 | A free model tier that rations calls | Models are tried in a fixed order, strongest first. A short rate limit is waited out; a long one puts that model on cooldown until the provider's `retry-after`, so it is not asked again in the meantime. |
 | Paying for the same analysis twice | Reports are keyed by the file's SHA-256 and a version derived from the prompts. The same file is served from the saved report: free for the same account, one credit and no model call for another. |

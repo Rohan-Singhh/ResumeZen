@@ -1,8 +1,8 @@
 import React, { useEffect, useState } from 'react';
-import { XMarkIcon, ArrowTopRightOnSquareIcon } from '@heroicons/react/24/outline';
+import { XMarkIcon } from '@heroicons/react/24/outline';
 import Modal from '../../components/ui/Modal';
 import ReportView from '../../components/report/ReportView';
-import { buttonClasses } from '../../components/ui/Button';
+import ResumeFileLink from '../../components/report/ResumeFileLink';
 import { timeAgo } from '../../utils/timeAgo';
 
 export default function ResumeDetailModal({ modalItem, onClose }) {
@@ -37,16 +37,7 @@ export default function ResumeDetailModal({ modalItem, onClose }) {
             </div>
             <div className="flex flex-shrink-0 items-center gap-2">
               <span className="t-meta hidden sm:block">{timeAgo(data.createdAt)}</span>
-              {data.resumeUrl && (
-                <a
-                  href={data.resumeUrl}
-                  target="_blank"
-                  rel="noreferrer"
-                  className={buttonClasses({ variant: 'ghost', size: 'sm' })}
-                >
-                  PDF <ArrowTopRightOnSquareIcon className="h-3.5 w-3.5" />
-                </a>
-              )}
+              <ResumeFileLink url={data.resumeUrl} status={data.fileStatus} />
               <button
                 type="button"
                 onClick={onClose}

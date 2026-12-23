@@ -1,11 +1,12 @@
 import React, { useState, useMemo } from 'react';
 import { motion, AnimatePresence } from 'framer-motion';
-import { PlusIcon, ArrowTopRightOnSquareIcon } from '@heroicons/react/24/outline';
+import { PlusIcon } from '@heroicons/react/24/outline';
 import { useNavigate } from 'react-router-dom';
 import { normalizeAnalysis } from '../../utils/analysisSchema';
 import { useResumeHistory } from '../../hooks/useResumeHistory';
 import { timeAgo } from '../../utils/timeAgo';
-import Button, { buttonClasses } from '../../components/ui/Button';
+import Button from '../../components/ui/Button';
+import ResumeFileLink from '../../components/report/ResumeFileLink';
 import Card from '../../components/ui/Card';
 import EmptyState from '../../components/ui/EmptyState';
 import PageHeader from '../../components/ui/PageHeader';
@@ -136,16 +137,13 @@ export default function Studio() {
                   Analyzed {activeResume.createdAt ? new Date(activeResume.createdAt).toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' }) : 'recently'}
                 </p>
               </div>
-              {activeResume.resumeUrl && (
-                <a
-                  href={activeResume.resumeUrl}
-                  target="_blank"
-                  rel="noreferrer"
-                  className={buttonClasses({ variant: 'secondary', size: 'sm', className: 'flex-shrink-0 self-start sm:self-auto' })}
-                >
-                  Original PDF <ArrowTopRightOnSquareIcon className="h-3.5 w-3.5" />
-                </a>
-              )}
+              <ResumeFileLink
+                url={activeResume.resumeUrl}
+                status={activeResume.fileStatus}
+                label="Original PDF"
+                variant="secondary"
+                className="flex-shrink-0 self-start sm:self-auto"
+              />
             </div>
 
             <AnimatePresence mode="wait" initial={false}>

@@ -84,6 +84,14 @@ export default function DashboardWelcome() {
   const analyses = useMemo(() => history.map(normalizeAnalysis), [history]);
   const latestAnalysis = analyses[0] || null;
 
+  // The report on screen was captured when it was opened. Prefer the copy in
+  // history once it is there, so late changes (the file link arriving) show up
+  // without closing and reopening it.
+  const openReport = useMemo(() => {
+    if (!selectedResume) return null;
+    return analyses.find((a) => a.id && a.id === selectedResume.id) || selectedResume;
+  }, [selectedResume, analyses]);
+
   const resetFileInput = () => {
     if (fileInputRef.current) fileInputRef.current.value = '';
   };
@@ -253,7 +261,7 @@ export default function DashboardWelcome() {
         onClose={closeAnalysis}
         onViewReport={handleViewReport}
       />
-      <ResumeDetailModal modalItem={selectedResume} onClose={() => setSelectedResume(null)} />
+      <ResumeDetailModal modalItem={openReport} onClose={() => setSelectedResume(null)} />
     </div>
   );
 }
