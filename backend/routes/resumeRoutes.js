@@ -44,6 +44,18 @@ const analyzeLimiter = rateLimit({
   message: { success: false, message: 'Too many analyses in a short time. Please wait a few minutes.' }
 });
 
+// Job polling is exempt from the global per-IP limit (config/middleware/
+// rateLimit.js) and bounded per account here. A client polling every two
+// seconds makes 300 requests in ten minutes; this allows a few jobs at once.
+const pollLimiter = rateLimit({
+  windowMs: 10 * 60 * 1000,
+  max: 900,
+  standardHeaders: true,
+  legacyHeaders: false,
+  keyGenerator: (req) => `poll:${req.user.userId}`,
+  message: { success: false, message: 'Too many status checks. Please wait a moment.' }
+});
+
 const IDEMPOTENCY_KEY = /^[A-Za-z0-9_-]{8,128}$/;
 
 /**
@@ -153,7 +165,7 @@ const createResumeRouter = (jobs = defaultJobs) => {
    * Poll an analysis job
    * GET /api/resume/jobs/:id
    */
-  router.get('/jobs/:id', authMiddleware, async (req, res) => {
+  router.get('/jobs/:id', authMiddleware, pollLimiter, async (req, res) => {
     try {
       if (!mongoose.isValidObjectId(req.params.id)) {
         return res.status(404).json({ success: false, message: 'Job not found' });

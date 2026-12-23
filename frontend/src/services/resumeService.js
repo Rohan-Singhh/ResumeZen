@@ -2,6 +2,9 @@ import axios from 'axios';
 
 /** How often to ask the server whether an analysis has finished. */
 const POLL_INTERVAL_MS = 2000;
+/** Most analyses finish quickly; after this many polls, ask less often. */
+const FAST_POLLS = 10;
+const SLOW_POLL_INTERVAL_MS = 5000;
 /** Give up waiting after this long; the job keeps running and lands in history. */
 const POLL_TIMEOUT_MS = 4 * 60 * 1000;
 /** Consecutive failed polls tolerated before treating the connection as lost. */
@@ -56,26 +59,41 @@ const STILL_RUNNING = {
   message: 'This is taking longer than usual. Your report will appear on the overview when it is ready.'
 };
 
-/** Whether a job has reached a state the caller can act on. Throws if it failed. */
+/**
+ * Whether a response carries a finished report. Throws if the job failed.
+ *
+ * A backend from before analysis moved to jobs answers the upload with the
+ * report itself and no status or job id. That is a finished result too, which
+ * is what lets this client be deployed ahead of the new backend.
+ */
 const isFinished = (job) => {
   if (job.status === 'failed') throw jobError(job);
-  if (job.status === 'succeeded' && job.data?.analysis?.structured) return true;
+
+  const hasReport = Boolean(job.data?.analysis?.structured);
+  if (hasReport && (job.status === 'succeeded' || job.status === undefined)) return true;
+
   if (!job.jobId) throw jobError({ message: 'The server did not accept the upload.', httpStatus: 500 });
   return false;
 };
 
 /**
  * Fetch a job's current state. A blip while polling is not a failed analysis
- * (the job is still running), so server and network errors return null and
- * are counted by the caller; a 4xx means the job is gone and is thrown.
+ * (the job is still running), so network errors, server errors and rate
+ * limiting return null and are counted by the caller. Any other 4xx means the
+ * job is gone and is thrown.
  */
 const fetchJob = async (jobId) => {
   try {
-    const { data } = await axios.get(`/api/resume/jobs/${jobId}`, { timeout: 15000 });
+    const { data } = await axios.get(`/api/resume/jobs/${jobId}`, {
+      timeout: 15000,
+      // The global 429 handler waits out Retry-After, which can exceed the
+      // time left to wait for this job. Polling paces itself instead.
+      skipRateLimitRetry: true
+    });
     return data;
   } catch (error) {
     const status = error.response?.status;
-    if (status && status < 500) throw error;
+    if (status && status < 500 && status !== 429) throw error;
     return null;
   }
 };
@@ -100,6 +118,7 @@ export const analyzeUploadResume = async (file, options = {}) => {
   let job = submitted;
   let lastStage = null;
   let failures = 0;
+  let polls = 0;
   const deadline = Date.now() + POLL_TIMEOUT_MS;
 
   for (;;) {
@@ -110,7 +129,8 @@ export const analyzeUploadResume = async (file, options = {}) => {
     if (isFinished(job)) return job;
     if (Date.now() > deadline) throw jobError(STILL_RUNNING);
 
-    await sleep(POLL_INTERVAL_MS);
+    polls += 1;
+    await sleep(polls <= FAST_POLLS ? POLL_INTERVAL_MS : SLOW_POLL_INTERVAL_MS);
     const next = await fetchJob(job.jobId);
     failures = next ? 0 : failures + 1;
     if (failures >= MAX_POLL_FAILURES) {
