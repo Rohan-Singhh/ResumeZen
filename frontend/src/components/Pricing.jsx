@@ -1,8 +1,8 @@
-import { useState, useEffect } from 'react';
 import { motion } from 'framer-motion';
 import { useNavigate } from 'react-router-dom';
-import axios from 'axios';
+import { useQuery } from '@tanstack/react-query';
 import { useAuth } from '../context/AuthContext';
+import { plansQuery } from '../services/planQueries';
 import SectionHeading from './ui/SectionHeading';
 import Button from './ui/Button';
 import PlanCard, { PlanCardSkeleton } from './PlanCard';
@@ -76,33 +76,12 @@ const formatPeriod = (period) => {
 export default function Pricing() {
   const navigate = useNavigate();
   const { currentUser } = useAuth();
-  const [plans, setPlans] = useState([]);
-  const [loading, setLoading] = useState(true);
-
-  useEffect(() => {
-    let cancelled = false;
-
-    (async () => {
-      if (import.meta.env.PROD) {
-        try {
-          const response = await axios.get('/api/plans');
-          if (!cancelled && response.data?.plans?.length > 0) {
-            setPlans(response.data.plans);
-            setLoading(false);
-            return;
-          }
-        } catch {
-          // fall through to the built-in list
-        }
-      }
-      if (!cancelled) {
-        setPlans(FALLBACK_PLANS);
-        setLoading(false);
-      }
-    })();
-
-    return () => { cancelled = true; };
-  }, []);
+  // The same cached query the dashboard uses, so the catalogue is fetched
+  // once per session. If it cannot be loaded, show the built-in list rather
+  // than an empty pricing section.
+  const { data, isPending, isError } = useQuery(plansQuery);
+  const loading = isPending && !isError;
+  const plans = data?.length > 0 ? data : FALLBACK_PLANS;
 
   // Buying happens in the dashboard, where the purchase flow lives
   const handleSelectPlan = () => navigate(currentUser ? '/dashboard/plans' : '/login');

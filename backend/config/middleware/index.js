@@ -4,6 +4,7 @@
  */
 
 const configureSecurity = require('./security');
+const configureCompression = require('./compression');
 const configureLogger = require('./logger');
 const configureRateLimit = require('./rateLimit');
 const configureBodyParsers = require('./parser');
@@ -18,13 +19,16 @@ const configureMiddleware = (app) => {
   // 1. Security middleware
   configureSecurity(app);
   
-  // 2. Logging middleware (to log all requests)
+  // 2. Response compression (before anything that writes a body)
+  configureCompression(app);
+
+  // 3. Logging middleware (to log all requests)
   configureLogger(app);
   
-  // 3. Rate limiting (after logging but before parsing)
+  // 4. Rate limiting (after logging but before parsing)
   configureRateLimit(app);
   
-  // 4. Request body parsers
+  // 5. Request body parsers
   configureBodyParsers(app);
 };
 

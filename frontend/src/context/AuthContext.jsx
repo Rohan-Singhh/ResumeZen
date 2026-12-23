@@ -3,6 +3,8 @@ import axios from 'axios';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { auth } from '../firebase';
 import { onAuthStateChanged } from 'firebase/auth';
+import { plansQuery } from '../services/planQueries';
+import { resumeHistoryQuery } from '../services/resumeService';
 
 const AuthContext = createContext();
 
@@ -76,13 +78,20 @@ export const AuthProvider = ({ children }) => {
   const [firebaseUser, setFirebaseUser] = useState(null);
   const [firebaseInitialized, setFirebaseInitialized] = useState(false);
   const [restoringSession, setRestoringSession] = useState(!!localStorage.getItem('token'));
+  // True as soon as a session token exists. Account data (plans, history) is
+  // gated on this rather than on the profile having loaded, so those requests
+  // start alongside the profile request instead of queueing behind it.
+  const [hasSession, setHasSession] = useState(!!localStorage.getItem('token'));
 
   // Keep the auth header in sync with localStorage, including across tabs
   useEffect(() => {
     setAuthHeader(localStorage.getItem('token'));
 
     const handleStorage = (e) => {
-      if (e.key === 'token') setAuthHeader(e.newValue);
+      if (e.key === 'token') {
+        setAuthHeader(e.newValue);
+        setHasSession(!!e.newValue);
+      }
     };
     window.addEventListener('storage', handleStorage);
     return () => window.removeEventListener('storage', handleStorage);
@@ -93,31 +102,37 @@ export const AuthProvider = ({ children }) => {
   // already does caching, deduplication of in-flight requests, and staleness.
 
   const { data: userPlans = [] } = useQuery({
-    queryKey: ['userPlans', currentUser?._id],
+    // Not keyed by user id: that would refetch the moment the profile arrives.
+    // The cache is cleared on logout and on login, so users never share it.
+    queryKey: ['userPlans'],
     queryFn: async () => {
       const response = await axios.get('/api/plans/user');
       return response.data.userPlans || [];
     },
     // Only once the backend session exists — the optimistic user set during
     // Google sign-in has no _id and no token, so fetching would just 401.
-    enabled: !!currentUser?._id
+    enabled: hasSession
   });
 
-  const { data: availablePlans = [] } = useQuery({
-    queryKey: ['plans'],
-    queryFn: async () => {
-      const response = await axios.get('/api/plans', { timeout: 10000 });
-      if (!response.data?.plans) throw new Error('Invalid API response format');
-      // Map backend plans to frontend format using code as _id
-      return response.data.plans.map(plan => ({ ...plan, _id: plan.code }));
-    },
-    staleTime: 30 * 60 * 1000 // Plan catalogue rarely changes
-  });
+  const { data: availablePlans = [] } = useQuery(plansQuery);
 
-  const fetchUserPlans = useCallback(async () => {
-    const result = await queryClient.refetchQueries({ queryKey: ['userPlans'] });
-    return result;
-  }, [queryClient]);
+  // The dashboard pages are lazy-loaded behind the auth guard, so their own
+  // history query would only start once the profile had loaded and the page
+  // chunk had arrived. Start it here, in parallel with the profile request.
+  useEffect(() => {
+    if (hasSession) queryClient.prefetchQuery(resumeHistoryQuery);
+  }, [hasSession, queryClient]);
+
+  /**
+   * Refresh the credit balance. Several flows ask for this back to back (a
+   * purchase resolves, then the page that started it asks again), so a call
+   * that arrives while a fetch is already running joins it instead of
+   * starting a second request.
+   */
+  const fetchUserPlans = useCallback(
+    () => queryClient.refetchQueries({ queryKey: ['userPlans'] }, { cancelRefetch: false }),
+    [queryClient]
+  );
 
   const fetchUserData = useCallback(async () => {
     try {
@@ -150,6 +165,7 @@ export const AuthProvider = ({ children }) => {
           if (response.data.success) {
             localStorage.setItem('token', response.data.token);
             setAuthHeader(response.data.token);
+            setHasSession(true);
             setCurrentUser(response.data.user);
           }
         } catch (err) {
@@ -184,6 +200,7 @@ export const AuthProvider = ({ children }) => {
         console.error('Error restoring auth state:', err);
         localStorage.removeItem('token');
         setAuthHeader(null);
+        setHasSession(false);
       } finally {
         setRestoringSession(false);
         setAuthStatusChecked(true);
@@ -203,14 +220,19 @@ export const AuthProvider = ({ children }) => {
   // ─── Actions ─────────────────────────────────────────────
 
   const login = useCallback(async (userData, token) => {
+    // Account data is cached without a user id in the key; drop whatever a
+    // previous session left before this one starts reading it.
+    queryClient.removeQueries({ queryKey: ['userPlans'] });
+    queryClient.removeQueries({ queryKey: ['resumeHistory'] });
     localStorage.setItem('token', token);
     setAuthHeader(token);
+    setHasSession(true);
     setCurrentUser(userData);
     setAuthStatusChecked(true);
     setRestoringSession(false);
     setError(null);
     return true;
-  }, []);
+  }, [queryClient]);
 
   const logout = useCallback(async () => {
     sessionStorage.setItem('logoutInProgress', 'true');
@@ -225,6 +247,7 @@ export const AuthProvider = ({ children }) => {
 
     localStorage.removeItem('token');
     setAuthHeader(null);
+    setHasSession(false);
     setCurrentUser(null);
 
     // Drop every cached server response so the next user starts clean
@@ -247,7 +270,9 @@ export const AuthProvider = ({ children }) => {
   const purchasePlan = useCallback(async (planId) => {
     try {
       const response = await axios.post(`/api/plans/${planId}/purchase`);
-      queryClient.invalidateQueries({ queryKey: ['userPlans'] });
+      // Awaited, so the caller sees the new balance when this resolves and
+      // has no reason to fetch it again.
+      await fetchUserPlans();
       return {
         success: true,
         message: 'Plan purchased successfully',
@@ -258,12 +283,12 @@ export const AuthProvider = ({ children }) => {
       setError('Failed to purchase plan: ' + message);
       return { success: false, error: message };
     }
-  }, [queryClient]);
+  }, [fetchUserPlans]);
 
   const usePlanCredit = useCallback(async (planId) => {
     try {
       const response = await axios.post('/api/plans/use-credit', { planId });
-      queryClient.invalidateQueries({ queryKey: ['userPlans'] });
+      fetchUserPlans();
       return {
         success: true,
         message: 'Credit used successfully',
@@ -274,18 +299,11 @@ export const AuthProvider = ({ children }) => {
       console.error('Error using plan credit:', message);
       return { success: false, error: message };
     }
-  }, [queryClient]);
+  }, [fetchUserPlans]);
 
   const getAvailablePlans = useCallback(async () => {
     try {
-      const plans = await queryClient.fetchQuery({
-        queryKey: ['plans'],
-        queryFn: async () => {
-          const response = await axios.get('/api/plans', { timeout: 10000 });
-          if (!response.data?.plans) throw new Error('Invalid API response format');
-          return response.data.plans.map(plan => ({ ...plan, _id: plan.code }));
-        }
-      });
+      const plans = await queryClient.fetchQuery(plansQuery);
 
       if (!plans?.length) {
         return { success: false, error: 'No plans available', plans: [] };
@@ -314,6 +332,7 @@ export const AuthProvider = ({ children }) => {
     usePlanCredit,
     getAvailablePlans,
     authStatusChecked,
+    hasSession,
     firebaseUser
   };
 

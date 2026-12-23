@@ -141,6 +141,15 @@ export const analyzeUploadResume = async (file, options = {}) => {
 };
 
 /**
+ * The analysis history as one shared query, so the auth context can start it
+ * the moment a session exists and every page reads the same cache entry.
+ */
+export const resumeHistoryQuery = {
+  queryKey: ['resumeHistory'],
+  queryFn: () => getResumeHistory()
+};
+
+/**
  * Fetch the user's resume analysis history.
  * @returns {Promise<Array>} - Array of ResumeAnalysis records (may be empty)
  */

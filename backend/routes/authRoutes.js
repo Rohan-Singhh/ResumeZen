@@ -86,6 +86,8 @@ const handleAuthUser = async (firebaseUID, userData) => {
       UserAuth.findOne({ firebaseUid: firebaseUID })
     ]);
     let user = userByEmail || userByUid;
+    // Set only for a first sign-in: [profile, links] as just created.
+    let created = null;
     
     if (!user) {
       // Prepare user data for creation
@@ -120,16 +122,13 @@ const handleAuthUser = async (firebaseUID, userData) => {
       user = await UserAuth.create(userAuthData);
       console.log('Created new user with firebaseUid:', firebaseUID);
       
-      // Initialize empty UserProfile for the new user
-      await UserProfile.create({
-        userId: user._id,
-        avatarUrl: userData.photoURL || ''
-      });
-      
-      // Initialize empty UserLinks for the new user
-      await UserLinks.create({
-        userId: user._id
-      });
+      // Initialize the empty profile and links together, and keep them: the
+      // response below needs both, and reading them back would be a third
+      // round trip for documents we just wrote.
+      created = await Promise.all([
+        UserProfile.create({ userId: user._id, avatarUrl: userData.photoURL || '' }),
+        UserLinks.create({ userId: user._id })
+      ]);
     } else {
       // Update existing user data if needed
       let needsUpdate = false;
@@ -218,7 +217,7 @@ const handleAuthUser = async (firebaseUID, userData) => {
       );
       
       // Fetch full profile data concurrently to return in the initial login response
-      const [userProfile, userLinks] = await Promise.all([
+      const [userProfile, userLinks] = created || await Promise.all([
         UserProfile.findOne({ userId: user._id }),
         UserLinks.findOne({ userId: user._id })
       ]);

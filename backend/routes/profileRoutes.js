@@ -9,6 +9,7 @@ const multer = require('multer');
 const upload = multer({ dest: 'uploads/' });
 const { uploadImage, deleteFromCloudinary } = require('../services/uploadService');
 const analysisJobs = require('../services/analysisJobService');
+const { toObjectId } = require('../utils/ids');
 const UserAuth = require('../models/UserAuth');
 const UserProfile = require('../models/UserProfile');
 const UserLinks = require('../models/UserLinks');
@@ -24,8 +25,16 @@ const admin = require('firebase-admin');
  */
 router.get('/', authMiddleware, async (req, res) => {
   try {
-    // Get user data from UserAuth
-    const userAuth = await UserAuth.findById(req.user.userId);
+    // The three documents are independent, so read them in one round trip
+    // instead of three. `.lean()` skips building Mongoose documents for data
+    // that is only read and serialised.
+    const userId = toObjectId(req.user.userId);
+    const [userAuth, userProfile, userLinks] = await Promise.all([
+      UserAuth.findById(userId).lean(),
+      UserProfile.findOne({ userId }).lean(),
+      UserLinks.findOne({ userId }).lean()
+    ]);
+
     if (!userAuth) {
       return res.status(404).json({
         success: false,
@@ -33,12 +42,6 @@ router.get('/', authMiddleware, async (req, res) => {
         error: 'User account not found'
       });
     }
-
-    // Get profile data if it exists
-    const userProfile = await UserProfile.findOne({ userId: req.user.userId });
-
-    // Get links data if it exists
-    const userLinks = await UserLinks.findOne({ userId: req.user.userId });
 
     // Combine all user data
     const userData = {
