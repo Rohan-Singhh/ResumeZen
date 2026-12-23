@@ -440,7 +440,7 @@ suite('analysis jobs', () => {
     finishUpload();
     await service.idle();
     assert.deepEqual(calls.deleted, ['resumes/late']);
-    assert.equal(calls.analyze, 0);
+    assert.equal(await ResumeAnalysis.countDocuments({ userId }), 0, 'no report was written for the failed job');
     assert.equal(await creditsLeft(plan), 1);
   });
 
@@ -561,6 +561,44 @@ suite('analysis jobs', () => {
     assert.match(done.error.message, /capacity is used up/);
     assert.equal(done.error.httpStatus, 503);
     assert.equal(await creditsLeft(plan), 1);
+  });
+
+  test('a storage failure does not fail the analysis', async () => {
+    const plan = await givePlan(1);
+    const { service, calls } = tracked(makeService({
+      uploadFile: async () => { throw Object.assign(new Error('Request Timeout'), { http_code: 499, name: 'TimeoutError' }); }
+    }));
+
+    const { job } = await service.submit({ userId, idempotencyKey: 'key-nostore-1', file });
+    await service.idle();
+
+    const { job: done, report: saved } = await service.getForUser(job._id, userId);
+    assert.equal(done.status, 'succeeded', 'the user still gets the report');
+    assert.equal(saved.overallScore, 69);
+    assert.equal(saved.resumeUrl, null, 'saved without a link to the file');
+    assert.equal(done.file.publicId, null);
+    assert.equal(await creditsLeft(plan), 0, 'a delivered report is charged');
+    assert.deepEqual(calls.deleted, [], 'nothing was stored, so nothing to remove');
+  });
+
+  test('a slow store does not hold the analysis up', async () => {
+    await givePlan(1);
+    let finishUpload;
+    const uploading = new Promise((resolve) => { finishUpload = resolve; });
+    const { service, calls } = tracked(makeService({
+      uploadFile: async () => { await uploading; return { secure_url: 'https://cdn.test/slow.pdf', publicId: 'resumes/slow', resourceType: 'image' }; }
+    }));
+
+    const { job } = await service.submit({ userId, idempotencyKey: 'key-slowstore-1', file });
+    await new Promise((r) => setTimeout(r, 150));
+    assert.equal(calls.analyze, 1, 'the model ran while the file was still uploading');
+    assert.equal((await service.getForUser(job._id, userId)).job.stage, 'saving');
+
+    finishUpload();
+    await service.idle();
+    const { job: done, report: saved } = await service.getForUser(job._id, userId);
+    assert.equal(done.status, 'succeeded');
+    assert.equal(saved.resumeUrl, 'https://cdn.test/slow.pdf');
   });
 
   test('shutdown fails and refunds a job that cannot finish in time', async () => {
