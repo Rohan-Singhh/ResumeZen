@@ -120,107 +120,6 @@ function hasEducationAnywhere(text) {
   return /education|bachelor|master|phd|university|college|school|degree|diploma|qualification/i.test(text);
 }
 
-// ─── AI output → ResumeAnalysis document ─────────────────────
-
-const str = (v, fallback = 'NA') =>
-  (typeof v === 'string' && v.trim()) ? v.trim() : fallback;
-
-const list = (v) =>
-  Array.isArray(v) ? v.filter(item => typeof item === 'string' && item.trim()) : [];
-
-const score = (v) =>
-  typeof v === 'number' && Number.isFinite(v)
-    ? Math.max(0, Math.min(100, Math.round(v)))
-    : 0;
-
-const oneOf = (v, allowed, fallback) => {
-  const match = allowed.find(a => a.toLowerCase() === String(v || '').trim().toLowerCase());
-  return match || fallback;
-};
-
-/**
- * Map a raw AI response onto the ResumeAnalysis schema.
- *
- * Models are inconsistent about types even at temperature 0, so every field is
- * coerced and clamped here rather than trusted. Keeps the persisted shape
- * stable regardless of which model in the fallback chain answered.
- *
- * @param {Object} ai - Parsed model output
- * @param {Object} ctx - Extra context recovered from the OCR text
- * @returns {Object} - Fields ready to persist
- */
-function normalizeAnalysis(ai, { likelyName } = {}) {
-  const overallScore = score(ai.overallScore);
-
-  return {
-    contactInformation: {
-      name: str(ai.contactInformation?.name, likelyName || 'NA'),
-      email: str(ai.contactInformation?.email),
-      phone: str(ai.contactInformation?.phone),
-      location: str(ai.contactInformation?.location),
-      linkedin: str(ai.contactInformation?.linkedin)
-    },
-    summary: str(ai.summary),
-    skills: {
-      technical: list(ai.skills?.technical),
-      soft: list(ai.skills?.soft)
-    },
-    workExperience: Array.isArray(ai.workExperience)
-      ? ai.workExperience.map(w => ({
-          company: str(w?.company),
-          position: str(w?.position),
-          duration: str(w?.duration),
-          responsibilities: list(w?.responsibilities),
-          achievements: list(w?.achievements)
-        }))
-      : [],
-    education: Array.isArray(ai.education)
-      ? ai.education.map(e => ({
-          institution: str(e?.institution),
-          degree: str(e?.degree),
-          field: str(e?.field),
-          graduationDate: str(e?.graduationDate)
-        }))
-      : [],
-    certifications: list(ai.certifications),
-
-    overallScore,
-    hiringRiskLevel: oneOf(
-      ai.hiringRiskLevel,
-      ['Low', 'Medium', 'High'],
-      // Derive from the score when the model omits or mangles the field
-      overallScore >= 75 ? 'Low' : overallScore >= 60 ? 'Medium' : 'High'
-    ),
-    strengths: list(ai.strengths),
-    recruiterScreening: {
-      verdict: oneOf(
-        ai.recruiterScreening?.verdict,
-        ['Pass', 'Borderline', 'Reject'],
-        overallScore >= 75 ? 'Pass' : overallScore >= 60 ? 'Borderline' : 'Reject'
-      ),
-      brutalFeedback: list(ai.recruiterScreening?.brutalFeedback),
-      redFlags: list(ai.recruiterScreening?.redFlags)
-    },
-    atsOptimization: {
-      score: score(ai.atsOptimization?.score),
-      missingKeywords: list(ai.atsOptimization?.missingKeywords),
-      formattingIssues: list(ai.atsOptimization?.formattingIssues)
-    },
-    technicalDepth: {
-      score: score(ai.technicalDepth?.score),
-      stackRelevance: str(ai.technicalDepth?.stackRelevance),
-      overusedBuzzwords: list(ai.technicalDepth?.overusedBuzzwords),
-      skillGaps: list(ai.technicalDepth?.skillGaps)
-    },
-    impactAndOwnership: {
-      score: score(ai.impactAndOwnership?.score),
-      weakVerbs: list(ai.impactAndOwnership?.weakVerbs),
-      missingMetrics: list(ai.impactAndOwnership?.missingMetrics),
-      recommendedMetricInjections: list(ai.impactAndOwnership?.recommendedMetricInjections)
-    }
-  };
-}
-
 /**
  * Analyze already-extracted resume text with AI and persist the result.
  *
@@ -249,14 +148,16 @@ const analyzeExtraction = async (extraction, options = {}) => {
       };
     }
 
-    const ai = analysis.data.structured || {};
+    // Already validated and scored by buildAnalysisRecord (analysisSchema.js).
+    const record = analysis.data.structured;
 
     // Search the OCR text directly as a safety net for the two fields we use to
     // decide whether the document was a resume at all.
     const likelyName = findLikelyName(extraction.data.extractedText);
     const hasEdu = hasEducationAnywhere(extraction.data.extractedText);
-
-    const record = normalizeAnalysis(ai, { likelyName });
+    if (record.contactInformation.name === 'NA' && likelyName) {
+      record.contactInformation.name = likelyName;
+    }
 
     // Save to ResumeAnalysis if userId and planId are provided
     let savedAnalysis = null;
@@ -266,6 +167,7 @@ const analyzeExtraction = async (extraction, options = {}) => {
         planId: options.planId,
         resumeUrl: pdfUrl,
         ...record,
+        aiModel: analysis.data.model,
         raw: analysis.data.raw || null
       });
     }
@@ -281,7 +183,7 @@ const analyzeExtraction = async (extraction, options = {}) => {
         success: true,
         data: {
           extraction: extraction.data,
-          analysis: analysis.data,
+          analysis: { structured: record, model: analysis.data.model },
           resumeAnalysisId: savedAnalysis ? savedAnalysis._id : null,
           warning: null
         }
@@ -291,7 +193,7 @@ const analyzeExtraction = async (extraction, options = {}) => {
     return {
       success: false,
       error: 'Failed to process resume',
-      data: { extraction: extraction.data, analysis: analysis.data },
+      data: { extraction: extraction.data },
       status: 422
     };
   } catch (error) {
