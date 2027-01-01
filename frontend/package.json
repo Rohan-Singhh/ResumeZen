@@ -8,6 +8,7 @@
     "build": "vite build",
     "lint": "eslint .",
     "preview": "vite preview",
+    "test": "node --test \"src/**/*.test.js\"",
     "emulators": "firebase emulators:start",
     "dev:emulate": "firebase emulators:start & vite",
     "emulators:auth": "firebase emulators:start --only auth",

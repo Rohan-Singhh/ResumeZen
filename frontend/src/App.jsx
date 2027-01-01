@@ -1,39 +1,43 @@
 import { BrowserRouter as Router, Routes, Route, useLocation } from 'react-router-dom';
 import { AnimatePresence, motion, MotionConfig } from 'framer-motion';
-import { useState, createContext, useContext, useEffect, useCallback, useRef, lazy, Suspense } from 'react';
+import { useState, createContext, useContext, useEffect, useCallback, useRef, Suspense } from 'react';
 import Landing from './pages/Landing';
 import AuthGuard from './components/auth/AuthGuard';
 import PageTransition from './components/PageTransition';
+import RouteErrorBoundary from './components/RouteErrorBoundary';
 import Spinner from './components/ui/Spinner';
 import { ToastProvider } from './components/ui/Toast';
+import { lazyRoute } from './utils/lazyRoute';
 
 // Landing is the entry point for logged-out visitors and stays eager. Everything
 // else is split out so a first-time visitor does not download the whole
 // dashboard, its charts, and the auth flow before seeing the marketing page.
+// lazyRoute reloads once if a chunk is gone, which happens to tabs left open
+// across a deploy (see utils/lazyRoute.js).
 const loadSuccessStories = () => import('./pages/SuccessStoriesPage');
 const loadLogin = () => import('./pages/Login');
 const loadDashboardLayout = () => import('./pages/Dashboard/DashboardLayout');
 const loadDashboardWelcome = () => import('./pages/Dashboard/DashboardWelcome');
 
-const SuccessStoriesPage = lazy(loadSuccessStories);
-const Login = lazy(loadLogin);
-const DashboardLayout = lazy(loadDashboardLayout);
-const DashboardWelcome = lazy(loadDashboardWelcome);
-const DashboardProfileEdit = lazy(() => import('./pages/Dashboard/DashboardProfileEdit'));
-const DashboardPlan = lazy(() => import('./pages/Dashboard/DashboardPlan'));
-const Studio = lazy(() => import('./pages/Dashboard/Studio'));
-const DashboardJobs = lazy(() => import('./pages/Dashboard/DashboardJobs'));
-const NotFound = lazy(() => import('./pages/NotFound'));
+const SuccessStoriesPage = lazyRoute(loadSuccessStories);
+const Login = lazyRoute(loadLogin);
+const DashboardLayout = lazyRoute(loadDashboardLayout);
+const DashboardWelcome = lazyRoute(loadDashboardWelcome);
+const DashboardProfileEdit = lazyRoute(() => import('./pages/Dashboard/DashboardProfileEdit'));
+const DashboardPlan = lazyRoute(() => import('./pages/Dashboard/DashboardPlan'));
+const Studio = lazyRoute(() => import('./pages/Dashboard/Studio'));
+const DashboardJobs = lazyRoute(() => import('./pages/Dashboard/DashboardJobs'));
+const NotFound = lazyRoute(() => import('./pages/NotFound'));
 
 // Warm the chunks a landing visitor is most likely to open next, once the
 // browser is idle, so "Get started" doesn't stall on a network round trip.
 function preloadLikelyRoutes() {
   const idle = window.requestIdleCallback || ((cb) => window.setTimeout(cb, 1500));
   idle(() => {
-    loadLogin();
-    loadSuccessStories();
-    loadDashboardLayout();
-    loadDashboardWelcome();
+    // Best effort. A failure here is handled when the route is actually opened.
+    for (const load of [loadLogin, loadSuccessStories, loadDashboardLayout, loadDashboardWelcome]) {
+      load().catch(() => {});
+    }
   });
 }
 
@@ -181,6 +185,7 @@ function AnimatedRoutes() {
           an unkeyed <Suspense>, so it never saw a child leave: exit animations
           never ran and pages swapped abruptly. mode="wait" fades the old page
           out before the new one fades in, so the two never stack. */}
+      <RouteErrorBoundary resetKey={location.pathname}>
       <AnimatePresence mode="wait" initial={false} onExitComplete={scrollToTop}>
         <Routes location={location} key={routeKeyFor(location.pathname)}>
           <Route path="/" element={<PageTransition><Landing /></PageTransition>} />
@@ -205,6 +210,7 @@ function AnimatedRoutes() {
           <Route path="*" element={<PageTransition>{withSuspense(<NotFound />)}</PageTransition>} />
         </Routes>
       </AnimatePresence>
+      </RouteErrorBoundary>
     </>
   );
 }
